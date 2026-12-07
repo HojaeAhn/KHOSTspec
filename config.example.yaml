@@ -2,7 +2,7 @@
 workpath: "working"
 darkpath: "darklibrary"
 savepath: "processed"
-refpath: "stdspeclibrary"
+refpath: "D:/stdspeclibrary"
 memory_limit: 32  # Decimal GB used to budget concurrent workers.
 
 # Observatory geodetic coordinates; set these for the observing site.

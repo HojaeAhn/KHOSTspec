@@ -1676,13 +1676,13 @@ def _header_value(header, keys, default=None):
 
 
 def _temperature(header):
-    """Prefer the measured detector temperature over its requested set point."""
-    value = _header_value(header, ("CCD-TEMP", "SET-TEMP", "CCDTEMP"))
+    """Get CCD set point temperature."""
+    value = _header_value(header, ("SET-TEMP", "CCD-TEMP"))
     return None if value is None else float(value)
 
 
 def validate_calibration(science_header, calibration_header, label="calibration",
-                         temperature_tolerance=0.5, require_temperature=True):
+                         temperature_tolerance=1., require_temperature=True):
     """Reject known detector/configuration mismatches and return missing fields.
 
     EGAIN is intentionally not compared: this camera's raw EGAIN is a placeholder
@@ -1851,7 +1851,7 @@ def _clipped_mean_variance_factor(sample_count):
 
 
 def _combine_raw_master(files, trim_i, trim_f, gain, rdnoise, memlim, bias=None,
-                        saturation=None, temperature_tolerance=0.5):
+                        saturation=None, temperature_tolerance=1.0):
     """Combine raw bias/dark samples in bounded row chunks with detector variance."""
     if not files:
         raise ValueError("No input files supplied for a master")
@@ -1925,7 +1925,7 @@ def _combine_raw_master(files, trim_i, trim_f, gain, rdnoise, memlim, bias=None,
 
 
 def make_bias_master(files, trim_i, trim_f, memlim=8e9, gain=1.0, rdnoise=0.0,
-                     saturation=None, temperature_tolerance=0.5):
+                     saturation=None, temperature_tolerance=1.0):
     """Build a clipped mean bias with read-noise variance and a stable bias ID."""
     result = _combine_raw_master(files, trim_i, trim_f, gain, rdnoise, memlim,
                                  saturation=saturation,
@@ -1936,7 +1936,7 @@ def make_bias_master(files, trim_i, trim_f, memlim=8e9, gain=1.0, rdnoise=0.0,
 
 
 def make_dark_master(files, mbias, trim_i, trim_f, memlim=8e9, gain=None,
-                     rdnoise=None, saturation=None, temperature_tolerance=0.5):
+                     rdnoise=None, saturation=None, temperature_tolerance=1.0):
     """Build a bias-subtracted dark, retaining its shared-bias covariance identity."""
     gain, rdnoise = _detector_parameters(mbias.meta, gain, rdnoise)
     raw = _combine_raw_master(files, trim_i, trim_f, gain, rdnoise, memlim,
@@ -1966,7 +1966,7 @@ def _required_variance(ccd, gain, rdnoise, kind):
     return np.broadcast_to((signal + (rdnoise / gain) ** 2) / count, ccd.shape).copy()
 
 
-def library_dark_candidates(directory, target_header, shape, temperature_tolerance=0.5):
+def library_dark_candidates(directory, target_header, shape, temperature_tolerance=1.0):
     """Inspect actual library headers and rank compatible masters by date.
 
     Temperature and exposure are never accepted from a filename alone. The
@@ -2002,7 +2002,7 @@ def library_dark_candidates(directory, target_header, shape, temperature_toleran
 
 
 def select_dark_master(target_header, shape, masters, exposures, dark_library=None,
-                       temperature_tolerance=0.5, incompatible_local_exposures=()):
+                       temperature_tolerance=1.0, incompatible_local_exposures=()):
     """Prefer compatible exact local or library masters before allowed scaling.
 
     If a same-exposure local dark was incompatible, a missing exact compatible
@@ -2062,7 +2062,7 @@ def select_dark_master(target_header, shape, masters, exposures, dark_library=No
 
 
 def basic_calibrate(ccd, mbias, mdark, darkexptimelist, trim_i, trim_f,
-                    gain=None, rdnoise=None, saturation=None, temperature_tolerance=0.5,
+                    gain=None, rdnoise=None, saturation=None, temperature_tolerance=1.0,
                     dark_library=None, incompatible_local_exposures=()):
     """Subtract compatible masters and propagate raw and shared calibration noise."""
     gain, rdnoise = _detector_parameters(mbias.meta, gain, rdnoise)
@@ -2085,9 +2085,10 @@ def basic_calibrate(ccd, mbias, mdark, darkexptimelist, trim_i, trim_f,
     dark_exposure = float(dark.meta["EXPTIME"])
     alpha = exposure / dark_exposure
     if not np.isclose(alpha, 1.0, rtol=0, atol=1e-10):
-        warnings.warn(f"Dark scaled by {alpha:g}: science {exposure:g} s / dark {dark_exposure:g} s "
-                      f"({selection['reason']}); linear dark-current scaling assumed",
-                      RuntimeWarning, stacklevel=2)
+        if exposure>10:
+            warnings.warn(f"Dark scaled by {alpha:g}: science {exposure:g} s / dark {dark_exposure:g} s "
+                          f"({selection['reason']}); linear dark-current scaling assumed",
+                          RuntimeWarning, stacklevel=2)
     raw = np.asarray(ccd.data, dtype=float)
     raw_variance = _variance(ccd)
     detector_variance = raw_variance is None
@@ -5042,13 +5043,13 @@ FATAL_EXTRACTION_BITS = FATAL_QUALITY
 DEFAULT_LINES = {
     "H2O": {"center": 7240, "width": 100},
     "O2-B": {"center": 6897.5, "width": 50},
-    "H-alpha": {"center": 6562.8, "width": 40},
-    "H-beta": {"center": 4861.3, "width": 38},
+    "H-alpha": {"center": 6562.8, "width": 45},
+    "H2O-6500": {"center": 6495.0, "width": 30},
+    "H-beta": {"center": 4861.3, "width": 42},
     "H-gamma": {"center": 4340.5, "width": 37},
     "H-delta": {"center": 4101.7, "width": 36},
     "H-epsilon": {"center": 3970.1, "width": 35},
 }
-
 
 class ResponseError(RuntimeError):
     """Indicate an unusable response instead of fabricating a unit response."""
@@ -5354,19 +5355,21 @@ def read_spectrum(path):
 
 def _resolve_coordinate(name, header=None, coordinates=None, offline=False):
     """Resolve configured coordinates, then explicit FITS coordinates or a name."""
-    coordinates = coordinates or {}
-    key = str(name).replace(" ", "").lower()
-    for candidate, value in coordinates.items():
-        if str(candidate).replace(" ", "").lower() == key:
-            return SkyCoord(float(value["ra_deg"]) * u.deg, float(value["dec_deg"]) * u.deg)
-    header = header or {}
-    if "OBJCTRA" in header and "OBJCTDEC" in header:
-        return SkyCoord(str(header["OBJCTRA"]), str(header["OBJCTDEC"]), unit=(u.hourangle, u.deg))
-    if "RA" in header and "DEC" in header:
-        return SkyCoord(float(header["RA"]) * u.deg, float(header["DEC"]) * u.deg)
-    if offline:
-        raise ValueError(f"No local coordinates for {name}; online resolution is disabled.")
-    return SkyCoord.from_name(str(name))
+    if offline is False:
+        return SkyCoord.from_name(str(name))
+    else:
+        coordinates = coordinates or {}
+        key = str(name).replace(" ", "").lower()
+        for candidate, value in coordinates.items():
+            if str(candidate).replace(" ", "").lower() == key:
+                return SkyCoord(float(value["ra_deg"]) * u.deg, float(value["dec_deg"]) * u.deg)
+        header = header or {}
+        if "OBJCTRA" in header and "OBJCTDEC" in header:
+            return SkyCoord(str(header["OBJCTRA"]), str(header["OBJCTDEC"]), unit=(u.hourangle, u.deg))
+        if "RA" in header and "DEC" in header:
+            return SkyCoord(float(header["RA"]) * u.deg, float(header["DEC"]) * u.deg)
+        else:
+            raise ValueError(f"No local coordinates for {name}; online resolution is disabled.")
 
 
 def get_airmass(header, target_coord, location):
@@ -5730,14 +5733,13 @@ def _spline_fit(wave, ratio, variance, support, lines, order, clip_sigma, n_iter
     models = []
     spacing = (upper - lower) / order
     failures = []
-    water = (lines or {}).get("H2O")
     for shift in range(int(n_shifts)):
         knots = np.linspace(lower - spacing, upper + spacing, order + 3) + spacing * shift / n_shifts
         knots = knots[(knots > lower + 1) & (knots < upper - 1)]
-        if water is not None:
-            # Preserve every original knot outside the excluded water interval.
-            gap_low = water["center"] - water["width"]
-            gap_high = water["center"] + water["width"]
+        for value in (lines or {}).values():
+            # Remove unconstrained interior knots inside every masked line/telluric gap.
+            gap_low = value["center"] - value["width"]
+            gap_high = value["center"] + value["width"]
             knots = knots[(knots < gap_low) | (knots > gap_high)]
         current = good.copy()
         model = None
@@ -6475,7 +6477,7 @@ def worker_count(config, jobs, estimated_bytes):
     if jobs <= 0:
         return 0
     requested = config.get("Runtime", {}).get("max_workers")
-    cpu_limit = max(1, (os.cpu_count() or 2) // 2 - 2)
+    cpu_limit = max(1, (os.cpu_count() or 2) //2 - 2)
     if requested is not None:
         cpu_limit = max(1, int(requested))
     memory_bytes = float(config.get("memory_limit", 32)) * 1e9
@@ -7228,7 +7230,7 @@ def main(obspath, configpath):
                     if config.get('Runtime', {}).get('update_dark_library', True):
                         library = Path(config['darkpath'])
                         library.mkdir(parents=True, exist_ok=True)
-                        temp = dark.header.get('CCD-TEMP', dark.header.get('SET-TEMP'))
+                        temp = dark.header.get('SET-TEMP', dark.header.get('CCD-TEMP'))
                         date = str(dark.header.get('DATE-OBS', ''))[:10].replace('-', '')
                         # Round half values away from zero for the filename only.
                         filename_temp = int(Decimal(str(temp)).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
