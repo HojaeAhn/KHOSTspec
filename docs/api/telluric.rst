@@ -1,11 +1,12 @@
-Telluric LUT and 3C+3B hybrid correction
-========================================
+Telluric LUT and hybrid correction
+==================================
 
-Build and cache site-specific HITRAN2020 multi-layer Voigt transmission lookup
-tables, fit atmospheric and LSF parameters on bracketing flux standards, and
-apply TiO-safe 3C+3B hybrid telluric correction to science targets. See
-:doc:`../configuration` for ``Telluric`` settings and :doc:`../outputs` for
-FITS header provenance keywords.
+Build and cache site-specific continuous full-range HITRAN2020 multi-layer
+exact-Voigt transmission lookup tables, jointly fit atmospheric and LSF
+parameters on bracketing flux standards, and apply TiO-safe hybrid telluric
+correction to science targets. See :doc:`../configuration` for ``Telluric``
+settings and :doc:`../outputs` for FITS header provenance keywords, the
+``TELLURIC`` column, and quality bit ``2048``.
 
 .. currentmodule:: telluric
 
@@ -32,6 +33,8 @@ Public interfaces and helpers
 
 .. autofunction:: apply_telluric_correction
 
+.. autofunction:: extract_header_jd
+
 .. autofunction:: combine_group_prior
 
 .. autofunction:: interpolate_prior
@@ -54,7 +57,11 @@ They may change without preserving an external calling contract.
 
 .. autofunction:: _bracket_grid_index
 
+.. autofunction:: _interpolate_column_slice
+
 .. autofunction:: _interpolate_lut_profile
+
+.. autofunction:: _evaluate_species_varying_fwhm
 
 .. autofunction:: _continuum_coupled_ssr
 
@@ -63,3 +70,9 @@ They may change without preserving an external calling contract.
 .. autofunction:: _to_topocentric_wavelength
 
 .. autofunction:: _evaluate_transmission
+
+.. autofunction:: _refine_o2_continuous
+
+.. autofunction:: _fit_h2o_joint
+
+.. autofunction:: _collect_boundary_flags

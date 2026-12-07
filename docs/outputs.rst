@@ -55,6 +55,8 @@ The ``SPECTRUM`` binary table contains:
      - Sample standard deviation of the normalized Monte Carlo realizations.
    * - ``MASK``
      - Invalid-bin mask.
+   * - ``TELLURIC``
+     - Applied atmospheric telluric transmission vector (``1.0`` when disabled or outside line-list span).
    * - ``RESP_SCATTER``
      - Reference-frame log-response scatter indicator, distinct from ``FLUXERR``.
    * - ``QUALITY``
@@ -71,8 +73,9 @@ stores their identifiers. ``NORMTYPE``, ``NORMWLO``, ``NORMWHI``, ``NORMNPIX``,
 and ``NORMCOV`` describe the normalization. ``ERRMODEL``, ``SYSERR``, and
 ``CROSSCAL`` document the uncertainty assumptions discussed in :doc:`science`.
 When ``Telluric.enabled`` is true, ``.res.fits`` and final relative-flux headers
-also record ``TELCORR``,  ``TELPWV``, ``TELFWO2``, ``TELDLO2``,
-``TELFWH2``, ``TELDLH2``, and ``TELLUT``.
+also record ``TELCORR``, ``TELPWV``, ``TELFWO2``, ``TELDLO2``,
+``TELFWH2``, ``TELDLH2``, ``TELFLAG``, and ``TELLUT``, and pixels divided by
+telluric transmission ``< 0.98`` carry non-fatal quality bit ``2048``.
 
 Run status and failure inspection
 ---------------------------------

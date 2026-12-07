@@ -59,10 +59,10 @@ from sklearn.neighbors import NearestNeighbors
 from specutils import Spectrum
 from specutils.manipulation import FluxConservingResampler
 from telluric import (
-    DEFAULT_APPLY_BANDS,
     apply_telluric_correction,
     combine_group_prior,
     ensure_telluric_lut,
+    extract_header_jd,
     fit_standard_telluric,
     fit_target_telluric,
     interpolate_prior,
@@ -2332,6 +2332,9 @@ ANCHOR_FAILED = 512
 CR_PROFILE_UNSTABLE = 1024
 
 
+TELLURIC_CORRECTED = 2048
+
+
 FATAL_QUALITY = (INSUFFICIENT_SUPPORT | INVALID_BACKGROUND | APERTURE_OUTSIDE |
                  ANCHOR_FAILED | CR_PROFILE_UNSTABLE)
 
@@ -2347,6 +2350,7 @@ QUALITY_BIT_DESCRIPTIONS = {
     APERTURE_OUTSIDE: 'Aperture outside detector',
     ANCHOR_FAILED: 'Anchor normalization failed',
     CR_PROFILE_UNSTABLE: 'CR/profile did not stabilize',
+    TELLURIC_CORRECTED: 'Telluric transmission < 0.98 divided out',
 }
 
 
@@ -6005,19 +6009,19 @@ def generate_response_file(sci_dc_path, references, refpath, config, arc_ec_path
                 observed.wave, observed.flux, observed.valid, ref_airmass, lut,
                 vhelio_ms=vhelio, config=config,
             )
+            if telluric_result.flags:
+                _warning(
+                    f"{Path(sci_dc_path).name}: telluric fit flags: {','.join(telluric_result.flags)}.",
+                    notes,
+                )
             observed, native = apply_telluric_correction(observed, native, telluric_result)
             unmask_tel = True if tcfg.get("unmask_response_tellurics") is None else bool(tcfg.get("unmask_response_tellurics"))
             if telluric_result.applied and unmask_tel:
-                # Remove blind spline gaps for telluric bands already divided out.
-                bands_raw = tcfg.get("apply_bands")
-                applied_bands = set(bands_raw) if bands_raw is not None else set(DEFAULT_APPLY_BANDS)
+                # Remove blind spline gaps for telluric bands divided out by full-range LUT.
                 lines_cfg = dict(parameters.get("lines") or DEFAULT_LINES)
-                if "O2-B" in applied_bands:
-                    lines_cfg.pop("O2-B", None)
-                if "H2O-7200" in applied_bands:
-                    lines_cfg.pop("H2O", None)
-                if "H2O-6500" in applied_bands:
-                    lines_cfg.pop("H2O-6500", None)
+                lines_cfg.pop("O2-B", None)
+                lines_cfg.pop("H2O", None)
+                lines_cfg.pop("H2O-6500", None)
                 parameters["lines"] = lines_cfg
         else:
             _warning(f"{Path(sci_dc_path).name}: valid airmass unavailable; skipped standard telluric correction.", notes)
@@ -6068,8 +6072,9 @@ def generate_response_file(sci_dc_path, references, refpath, config, arc_ec_path
     if telluric_result is not None:
         write_telluric_header(header, telluric_result)
         if telluric_result.applied:
+            pwv_kind = "retrieved" if telluric_result.pwv_fitted else "assumed"
             header["HISTORY"] = (
-                f"PWV={telluric_result.pwv_zenith_mm:.2f} mm) applied before response fit."
+                f"Telluric (PWV={telluric_result.pwv_zenith_mm:.2f} mm, {pwv_kind}) applied before response fit."
             )
     header["HISTORY"] = "Only observed/template overlap is calibrated; no response extrapolation."
     header["HISTORY"] = "Input marginal variance includes upstream master-calibration variance."
@@ -6332,11 +6337,17 @@ def _correct_one(path, front, back, target_coord, site, config, group_number, ta
         lut_path = tcfg.get("_resolved_lut_path") or str(ensure_telluric_lut(config))
         lut = load_telluric_lut(Path(lut_path))
         vhelio = float(spectrum.header.get("VHELIO", 0.0)) if spectrum.header.get("HELAPPLY", False) else 0.0
-        prior = interpolate_prior(front, back, weight)
+        target_jd = extract_header_jd(spectrum.header)
+        prior = interpolate_prior(front, back, weight, target_jd=target_jd)
         telluric_result = fit_target_telluric(
             spectrum.wave, spectrum.flux, valid, current_airmass, lut,
             prior=prior, vhelio_ms=vhelio, config=config,
         )
+        if telluric_result.flags:
+            _warning(
+                f"{Path(path).name}: telluric fit flags: {','.join(telluric_result.flags)}.",
+                notes,
+            )
         if telluric_result.applied:
             tel_trans = telluric_result.transmission
         else:
@@ -6405,8 +6416,7 @@ def _correct_one(path, front, back, target_coord, site, config, group_number, ta
         write_telluric_header(header, telluric_result)
         if telluric_result.applied:
             header["HISTORY"] = (
-                f"Telluric correction ({telluric_result.mode}, "
-                f"PWV={telluric_result.pwv_zenith_mm:.2f} mm) applied."
+                f"Telluric correction (PWV={telluric_result.pwv_zenith_mm:.2f} mm) applied."
             )
     header["HISTORY"] = "Relative flux and error are dimensionless; science wavelength grid retained."
     header["HISTORY"] = "Response/normalization Monte Carlo includes spectral correlation."
@@ -6418,7 +6428,9 @@ def _correct_one(path, front, back, target_coord, site, config, group_number, ta
     suffix = match.group(1) if match else Path(path).stem.replace(".ec_dc", "")
     output = Path(path).parent / f"T{group_number + 1:03d}_{target_name}_relflux_{suffix}.fits"
     scatter = np.abs(1 - weight) * scatter_front + np.abs(weight) * scatter_back
-    target_quality = _quality_array(spectrum)
+    target_quality = _quality_array(spectrum).copy()
+    if telluric_result is not None and telluric_result.applied:
+        target_quality[tel_trans < 0.98] |= np.uint16(TELLURIC_CORRECTED)
     reference_quality = np.zeros(len(spectrum.wave), np.uint16)
     for group in (front,) if same_group else (front, back):
         operator, _ = _linear_operator(group["wave"], spectrum.wave, group["valid"])
@@ -6432,6 +6444,7 @@ def _correct_one(path, front, back, target_coord, site, config, group_number, ta
         fits.Column(name="FLUX", format="E", array=flux[sl].astype(np.float32)),
         fits.Column(name="FLUXERR", format="E", array=error[sl].astype(np.float32)),
         fits.Column(name="MASK", format="L", array=~valid[sl]),
+        fits.Column(name="TELLURIC", format="E", array=tel_trans[sl].astype(np.float32)),
         fits.Column(name="RESP_SCATTER", format="E", array=scatter[sl].astype(np.float32)),
         fits.Column(name="QUALITY", format="J", array=quality[sl].astype(np.int32)),
         fits.Column(name="TARGQUAL", format="J", array=target_quality[sl].astype(np.int32)),

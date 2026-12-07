@@ -169,9 +169,6 @@ Telluric correction
    * - ``unmask_response_tellurics``
      - Unmask corrected telluric windows (``O2-B``, ``H2O``, ``H2O-6500``)
        during standard-star response spline fitting; default ``true``.
-   * - ``apply_bands``
-     - Optical telluric bands to divide out; default
-       ``["O2-gamma", "H2O-6500", "O2-B", "H2O-7200"]``.
    * - ``transmission_floor``
      - Lower clip applied to synthesized transmission before division; default ``0.25``.
 

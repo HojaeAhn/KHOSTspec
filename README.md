@@ -274,7 +274,6 @@ access required).
 | `pwv_prior_rel_bound` | Allowed fractional `PWV` excursion around the interpolated standard prior; default `0.35` |
 | `dl_prior_bound_A` | Allowed `O2-B` topocentric flexure shift around the standard prior in Angstrom; default `1.00` |
 | `unmask_response_tellurics` | Unmask corrected telluric windows (`O2-B`, `H2O`, `H2O-6500`) during standard response fitting; default `true` |
-| `apply_bands` | Optical telluric bands to divide out; default `["O2-gamma", "H2O-6500", "O2-B", "H2O-7200"]` |
 | `transmission_floor` | Lower transmission clip applied before division; default `0.25` |
 
 ### Runtime and coordinates
@@ -322,7 +321,7 @@ collisions are handled through the controller's staged publication policy.
 | `effective_config.yaml`, `grouping_summary.json` | Applied configuration and frame associations |
 
 The final `SPECTRUM` table contains `WAVELENGTH`, `FLUX`, `FLUXERR`, `MASK`,
-`RESP_SCATTER`, `QUALITY`, `TARGQUAL`, and `REFQUAL`. Wavelengths use the air
+`TELLURIC`, `RESP_SCATTER`, `QUALITY`, `TARGQUAL`, and `REFQUAL`. Wavelengths use the air
 convention in Angstrom; inspect `SPECSYS` and correction metadata for the
 velocity frame. `MASK` marks invalid bins. Quality flags can also describe
 retained data, so a nonzero quality value is not automatically a fatal error.
@@ -333,8 +332,9 @@ from `FLUXERR`.
 identifies them. Normalization and uncertainty assumptions are recorded in
 headers including `NORMTYPE`, `NORMWLO`, `NORMWHI`, `NORMNPIX`, `NORMCOV`,
 `ERRMODEL`, `SYSERR`, and `CROSSCAL`. When telluric correction is enabled,
-`.res.fits` and final relative-flux headers also record `TELCORR`, 
-`TELPWV`, `TELFWO2`, `TELDLO2`, `TELFWH2`, `TELDLH2`, and `TELLUT`.
+`.res.fits` and final relative-flux headers also record `TELCORR`,
+`TELPWV`, `TELFWO2`, `TELDLO2`, `TELFWH2`, `TELDLH2`, `TELFLAG`, and `TELLUT`,
+and pixels divided by `TELLURIC < 0.98` carry non-fatal quality bit `2048`.
 
 `main` returns the run manifest as a dictionary. Its status is `completed`,
 `completed_with_warnings`, `partial_success`, or `failed`. Inspect that status
@@ -343,7 +343,7 @@ and the recorded events rather than relying only on the presence of a file.
 ## Documentation
 
 The Sphinx documentation includes a user guide and a searchable API reference
-for all 233 module-level functions and classes. API descriptions and signatures
+for all 239 module-level functions and classes. API descriptions and signatures
 are read directly from the current source and docstrings.
 
 Build the HTML site from the repository root:
@@ -410,7 +410,7 @@ python -m pip install -r requirements-dev.txt
 python -m pytest tests
 ```
 
-The public test suite contains 12 portable tests covering path handling, the
+The public test suite contains 18 portable tests covering path handling, the
 entry module's delegation API, and the telluric LUT, fitting, and covariance
 propagation module. It does not require observation files.
 
