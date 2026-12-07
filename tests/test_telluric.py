@@ -172,7 +172,6 @@ def test_prior_roundtrip_and_skipped_fallbacks(sample_lut):
         telluric.write_telluric_header(hdr_b, res_b)
     assert not [w for w in caught if issubclass(w.category, fits.verify.VerifyWarning)]
     assert hdr_a["TELCORR"] is True
-    assert hdr_a["TELMODE"] == "standard_fit"
 
     spec_a = _DummySpectrum(np.arange(4.0), np.ones(4), np.ones(4), np.ones(4, bool), header=hdr_a)
     spec_b = _DummySpectrum(np.arange(4.0), np.ones(4), np.ones(4), np.ones(4, bool), header=hdr_b)

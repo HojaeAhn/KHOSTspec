@@ -333,7 +333,7 @@ from `FLUXERR`.
 identifies them. Normalization and uncertainty assumptions are recorded in
 headers including `NORMTYPE`, `NORMWLO`, `NORMWHI`, `NORMNPIX`, `NORMCOV`,
 `ERRMODEL`, `SYSERR`, and `CROSSCAL`. When telluric correction is enabled,
-`.res.fits` and final relative-flux headers also record `TELCORR`, `TELMODE`,
+`.res.fits` and final relative-flux headers also record `TELCORR`, 
 `TELPWV`, `TELFWO2`, `TELDLO2`, `TELFWH2`, `TELDLH2`, and `TELLUT`.
 
 `main` returns the run manifest as a dictionary. Its status is `completed`,

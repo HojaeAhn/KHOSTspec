@@ -6069,7 +6069,6 @@ def generate_response_file(sci_dc_path, references, refpath, config, arc_ec_path
         write_telluric_header(header, telluric_result)
         if telluric_result.applied:
             header["HISTORY"] = (
-                f"Telluric ({telluric_result.mode}, "
                 f"PWV={telluric_result.pwv_zenith_mm:.2f} mm) applied before response fit."
             )
     header["HISTORY"] = "Only observed/template overlap is calibrated; no response extrapolation."

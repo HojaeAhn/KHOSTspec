@@ -915,7 +915,7 @@ def fit_standard_telluric(
     best_err = math.inf
     for fw in lut.fwhm_grid:
         wg, prof = _interpolate_lut_profile(lut, "O2-B", "o2", airmass, float(fw))
-        for dl in np.linspace(-2.2, 2.2, 31):
+        for dl in np.linspace(-3.0, 3.0, 41):
             tm = np.interp(wo2 - dl, wg, prof, left=1.0, right=1.0)
             err = _continuum_coupled_ssr(uo2, yo2, tm, deg=2)
             if err < best_err:
@@ -1262,7 +1262,6 @@ def write_telluric_header(header, result: TelluricResult) -> None:
         :func:`fit_target_telluric`.
     """
     header["TELCORR"] = (bool(result.applied), "HITRAN2020 LUT telluric correction")
-    header["TELMODE"] = (result.mode, "Telluric correction mode")
     header["TELPWV"] = (round(float(result.pwv_zenith_mm), 3), "Retrieved zenith PWV (mm)")
     header["TELFWO2"] = (round(float(result.fw_o2), 3), "Adopted O2-B LSF FWHM (A)")
     header["TELDLO2"] = (round(float(result.dl_o2), 4), "Adopted O2-B shift (A)")
