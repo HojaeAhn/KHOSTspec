@@ -5,7 +5,7 @@ The reference below reads signatures and docstrings from the installed local
 source during the Sphinx build. No observation reduction is executed. Public
 interfaces appear before internal implementation helpers on each page.
 
-All module-level functions and classes defined in the two production modules
+All module-level functions and classes defined in the three production modules
 are included. Nested local helpers are implementation details of their parent
 functions and can be inspected through the source-code links.
 
@@ -20,6 +20,7 @@ functions and can be inspected through the source-code links.
    anchor_covariance
    wavelength
    response
+   telluric
    legacy_continuum
 
 Modules
@@ -28,3 +29,5 @@ Modules
 .. automodule:: speclibparallel
 
 .. automodule:: spec_reduction_parallel
+
+.. automodule:: telluric

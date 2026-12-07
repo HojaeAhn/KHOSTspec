@@ -11,6 +11,8 @@ and response-corrected relative-flux spectra.
 | --- | --- |
 | [spec_reduction_parallel.py](spec_reduction_parallel.py) | Command-line entry point and compatible worker aliases |
 | [speclibparallel.py](speclibparallel.py) | Calibration, tracing, extraction, wavelength and response processing, and run controller |
+| [telluric.py](telluric.py) | Site-aware HITRAN2020 LUT generation, caching, and telluric correction |
+| [hitran_telluric_lines.csv.gz](hitran_telluric_lines.csv.gz) | Bundled compact HITRAN2020 `O2` and `H2O` line list for offline LUT synthesis |
 | [config.example.yaml](config.example.yaml) | Portable example configuration |
 | [NeAr.csv](NeAr.csv) | Reference arc wavelengths in Angstrom |
 | [requirements.txt](requirements.txt) | Direct dependency versions used for validation |
@@ -18,6 +20,7 @@ and response-corrected relative-flux spectra.
 | [requirements-docs.txt](requirements-docs.txt) | Sphinx documentation dependency |
 | [docs/index.rst](docs/index.rst) | User guide and API reference source |
 | [tests/test_entrypoint.py](tests/test_entrypoint.py) | Portable command-line and delegation tests |
+| [tests/test_telluric.py](tests/test_telluric.py) | Portable telluric LUT, fitting, and covariance propagation tests |
 
 Observation data, master darks, standard-star template spectra, and local
 validation archives are not bundled.
@@ -77,7 +80,7 @@ when no suitable same-night master is available.
 | `OBJECT` | `Arc` for lamp frames; otherwise a configured target or reference-star name |
 | `JD`, `JD-OBS`, `MJD`, or `MJD-OBS` | Time ordering and group discovery; `JD` has priority |
 | `EXPTIME` | Exposure time in seconds for calibration and dark selection |
-| `CCD-TEMP`, `SET-TEMP`, or `CCDTEMP` | Detector temperature for calibration compatibility; measured temperature is preferred |
+| `SET-TEMP` or `CCD-TEMP` | Detector temperature for calibration compatibility; set-point temperature is preferred |
 | `DATE-OBS` | Observation time for airmass, velocity correction, and dark-library selection |
 | `OBJCTRA` / `OBJCTDEC` | Optional coordinates: RA as hour angle, Dec in degrees |
 | `RA` / `DEC` | Alternative coordinates, both interpreted as numeric degrees |
@@ -129,7 +132,7 @@ Angstrom per line, with no header. The supplied `NeAr.csv` uses this format.
 
 Library darks use names such as `Mdark_T<temp>_E<exptime>_<YYYYMMDD>.fit`.
 Selection uses FITS metadata and detector compatibility, rather than assuming
-the filename is authoritative. The default temperature tolerance is 0.5 degrees C.
+the filename is authoritative. The default temperature tolerance is 1.0 degrees C.
 The normal preference is an exact-exposure same-night master, an exact-exposure
 library master, then a compatible scaled same-night or library master.
 
@@ -152,12 +155,18 @@ is `false`.
    correction. A heliocentric velocity correction is attempted; a failed
    correction is recorded and the uncorrected wavelength grid is retained.
    Check the output wavelength-frame metadata and warnings.
-5. **Fit reference responses.** Compare reference-star spectra with their
-   templates, matching spectral resolution when the required information is
-   available, and propagate the response uncertainty.
+5. **Fit reference responses.** When `Telluric.enabled` is true (default),
+   automatically build/load the site-specific HITRAN2020 LUT, fit and divide
+   atmospheric telluric absorption on reference stars, and record the retrieved
+   parameters in `.res.fits` headers. Then compare reference-star spectra with
+   their templates, matching spectral resolution when the required information
+   is available, and propagate the response uncertainty.
 6. **Correct target spectra.** Interpolate the bracketing reference groups'
-   log responses in airmass, divide the target spectrum by that response, and
-   normalize in a fixed wavelength window.
+   log responses in airmass. When telluric correction is enabled, transfer the
+   interpolated reference telluric prior to each target, refine bounded
+   wavelength flexure and `PWV` drift, and divide both flux and Monte Carlo
+   realizations by the resulting transmission before response division and
+   fixed-window normalization.
 
 Flat frames are recognized and grouped, but **flat division is not applied**.
 The operating pipeline uses one aperture. In A+C extraction, the signed anchor
@@ -246,6 +255,28 @@ Use consistent extraction and response draw counts; downstream propagation uses
 their common sample IDs. Legacy `Resgen.lambda`, `pvalue`, and `dualyn` settings
 are not used by the current response-file pipeline.
 
+### Telluric correction
+
+When `Telluric.enabled` is true, the controller automatically builds and caches
+a site- and instrument-specific HITRAN2020 multi-layer Voigt `.npz` LUT from
+the top-level `elevation` and `Telluric.fwhm_grid` on the first run using the
+bundled `hitran_telluric_lines.csv.gz` (no manual preprocessing or internet
+access required).
+
+| `Telluric` key | Meaning |
+| --- | --- |
+| `enabled` | Apply telluric correction to standards and science targets; default `true` |
+| `lut_cache_dir` | Cache directory for `.npz` LUT files; `null` defaults to `telluric_cache/` beside `telluric.py` |
+| `lut_path` | Optional explicit path to a pre-built `.npz` LUT file |
+| `line_list_path` | Optional override path to `hitran_telluric_lines.csv.gz` |
+| `pressure_hpa`, `temperature_c` | Optional surface pressure in hPa (`null` derives it from `elevation`) and nominal temperature in Celsius (default `0.0`, rounded to 10 C in cache keys) |
+| `fwhm_grid` | Instrumental FWHM knots in Angstrom; default `[2.0, 3.0, 4.0, 5.0, 6.2, 7.5, 9.0]` |
+| `pwv_prior_rel_bound` | Allowed fractional `PWV` excursion around the interpolated standard prior; default `0.35` |
+| `dl_prior_bound_A` | Allowed `O2-B` topocentric flexure shift around the standard prior in Angstrom; default `1.00` |
+| `unmask_response_tellurics` | Unmask corrected telluric windows (`O2-B`, `H2O`, `H2O-6500`) during standard response fitting; default `true` |
+| `apply_bands` | Optical telluric bands to divide out; default `["O2-gamma", "H2O-6500", "O2-B", "H2O-7200"]` |
+| `transmission_floor` | Lower transmission clip applied before division; default `0.25` |
+
 ### Runtime and coordinates
 
 Optional runtime controls can be added to the YAML configuration:
@@ -262,10 +293,11 @@ the memory budget further limit the number of workers, including when
 `max_workers` is set. Numerical threads are limited within the worker stages.
 
 Set `Coordinates.<object>.ra_deg` and `Coordinates.<object>.dec_deg` for explicit
-coordinates in degrees. Resolution order is configuration, `OBJCTRA`/`OBJCTDEC`,
-`RA`/`DEC`, then online name lookup. With `Runtime.offline: true`, online name
-lookup and IERS automatic downloads are disabled for those processing stages;
-coordinates must be available from configuration or headers.
+coordinates in degrees. When `Runtime.offline` is `false` (default), target
+names are resolved online via `SkyCoord.from_name`. With `Runtime.offline: true`,
+online name lookup and IERS automatic downloads are disabled for those
+processing stages, and coordinates are resolved in order from configuration,
+`OBJCTRA`/`OBJCTDEC`, then `RA`/`DEC`.
 
 ## Outputs and run status
 
@@ -300,7 +332,9 @@ from `FLUXERR`.
 `MC_RELFLUX` contains the normalized Monte Carlo realizations; `MC_INDEX`
 identifies them. Normalization and uncertainty assumptions are recorded in
 headers including `NORMTYPE`, `NORMWLO`, `NORMWHI`, `NORMNPIX`, `NORMCOV`,
-`ERRMODEL`, `SYSERR`, and `CROSSCAL`.
+`ERRMODEL`, `SYSERR`, and `CROSSCAL`. When telluric correction is enabled,
+`.res.fits` and final relative-flux headers also record `TELCORR`, `TELMODE`,
+`TELPWV`, `TELFWO2`, `TELDLO2`, `TELFWH2`, `TELDLH2`, and `TELLUT`.
 
 `main` returns the run manifest as a dictionary. Its status is `completed`,
 `completed_with_warnings`, `partial_success`, or `failed`. Inspect that status
@@ -309,7 +343,7 @@ and the recorded events rather than relying only on the presence of a file.
 ## Documentation
 
 The Sphinx documentation includes a user guide and a searchable API reference
-for all 210 module-level functions and classes. API descriptions and signatures
+for all 233 module-level functions and classes. API descriptions and signatures
 are read directly from the current source and docstrings.
 
 Build the HTML site from the repository root:
@@ -376,8 +410,9 @@ python -m pip install -r requirements-dev.txt
 python -m pytest tests
 ```
 
-The public test suite contains six tests for path handling and the entry
-module's delegation API. It does not require observation files.
+The public test suite contains 12 portable tests covering path handling, the
+entry module's delegation API, and the telluric LUT, fitting, and covariance
+propagation module. It does not require observation files.
 
 The pre-release local review also passed 308 regression tests. Refactoring
 was checked on two real observation strips, each 61 by 6,216 pixels, with 256 Monte Carlo
@@ -388,8 +423,9 @@ fixtures and historical validation archives are not part of this repository.
 ## Local data and publication
 
 The included `.gitignore` allows the maintained source, example configuration,
-dependency files, README, documentation sources, arc line list, and portable tests. Local configuration
-files, observation data, products, and study archives are excluded.
+dependency files, README, documentation sources, arc and telluric line lists,
+and portable tests. Local configuration files, observation data, products,
+auto-generated `telluric_cache/` LUTs, and study archives are excluded.
 
 Generated FITS headers, manifests, and logs can retain original observation
 metadata and local paths. Review them separately before sharing reduced data.

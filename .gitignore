@@ -7,11 +7,14 @@
 !/requirements-docs.txt
 !/spec_reduction_parallel.py
 !/speclibparallel.py
+!/telluric.py
+!/hitran_telluric_lines.csv.gz
 !/config.example.yaml
 !/NeAr.csv
 !/tests/
 /tests/*
 !/tests/test_entrypoint.py
+!/tests/test_telluric.py
 !/docs/
 /docs/*
 !/docs/*.rst

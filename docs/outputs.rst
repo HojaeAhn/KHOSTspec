@@ -70,6 +70,9 @@ retained data. Use ``MASK`` and the quality definitions, including the
 stores their identifiers. ``NORMTYPE``, ``NORMWLO``, ``NORMWHI``, ``NORMNPIX``,
 and ``NORMCOV`` describe the normalization. ``ERRMODEL``, ``SYSERR``, and
 ``CROSSCAL`` document the uncertainty assumptions discussed in :doc:`science`.
+When ``Telluric.enabled`` is true, ``.res.fits`` and final relative-flux headers
+also record ``TELCORR``, ``TELMODE``, ``TELPWV``, ``TELFWO2``, ``TELDLO2``,
+``TELFWH2``, ``TELDLH2``, and ``TELLUT``.
 
 Run status and failure inspection
 ---------------------------------

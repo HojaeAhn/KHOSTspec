@@ -58,6 +58,17 @@ from sklearn.linear_model import RANSACRegressor
 from sklearn.neighbors import NearestNeighbors
 from specutils import Spectrum
 from specutils.manipulation import FluxConservingResampler
+from telluric import (
+    DEFAULT_APPLY_BANDS,
+    apply_telluric_correction,
+    combine_group_prior,
+    ensure_telluric_lut,
+    fit_standard_telluric,
+    fit_target_telluric,
+    interpolate_prior,
+    load_telluric_lut,
+    write_telluric_header,
+)
 from specutils.utils.wcs_utils import vac_to_air
 from threadpoolctl import threadpool_limits
 
@@ -5969,6 +5980,47 @@ def generate_response_file(sci_dc_path, references, refpath, config, arc_ec_path
     native = _native_source(sci_dc_path, observed)
     if not native[-1]:
         _warning(f"{Path(sci_dc_path).name}: pre-resampling noise provenance missing; output-bin independence is an approximation.", notes)
+    telluric_result = None
+    tcfg = config.get("Telluric") or {}
+    tel_enabled = True if tcfg.get("enabled") is None else bool(tcfg.get("enabled"))
+    if tel_enabled:
+        lut_path = tcfg.get("_resolved_lut_path") or str(ensure_telluric_lut(config))
+        lut = load_telluric_lut(Path(lut_path))
+        ref_airmass = None
+        try:
+            site = make_site(config)
+            ref_coord = _resolve_coordinate(
+                observed.header.get("OBJECT"), observed.header,
+                config.get("Coordinates"), bool(config.get("Runtime", {}).get("offline", False)),
+            )
+            ref_airmass = get_airmass(observed.header, ref_coord, site)
+        except Exception as exc:
+            _warning(f"{Path(sci_dc_path).name}: telluric airmass lookup failed ({exc}); checking header AIRMASS.", notes)
+            raw_am = observed.header.get("AIRMASS")
+            if raw_am is not None and np.isfinite(float(raw_am)) and float(raw_am) >= 1.0:
+                ref_airmass = float(raw_am)
+        if ref_airmass is not None and np.isfinite(ref_airmass) and ref_airmass >= 1.0:
+            vhelio = float(observed.header.get("VHELIO", 0.0)) if observed.header.get("HELAPPLY", False) else 0.0
+            telluric_result = fit_standard_telluric(
+                observed.wave, observed.flux, observed.valid, ref_airmass, lut,
+                vhelio_ms=vhelio, config=config,
+            )
+            observed, native = apply_telluric_correction(observed, native, telluric_result)
+            unmask_tel = True if tcfg.get("unmask_response_tellurics") is None else bool(tcfg.get("unmask_response_tellurics"))
+            if telluric_result.applied and unmask_tel:
+                # Remove blind spline gaps for telluric bands already divided out.
+                bands_raw = tcfg.get("apply_bands")
+                applied_bands = set(bands_raw) if bands_raw is not None else set(DEFAULT_APPLY_BANDS)
+                lines_cfg = dict(parameters.get("lines") or DEFAULT_LINES)
+                if "O2-B" in applied_bands:
+                    lines_cfg.pop("O2-B", None)
+                if "H2O-7200" in applied_bands:
+                    lines_cfg.pop("H2O", None)
+                if "H2O-6500" in applied_bands:
+                    lines_cfg.pop("H2O-6500", None)
+                parameters["lines"] = lines_cfg
+        else:
+            _warning(f"{Path(sci_dc_path).name}: valid airmass unavailable; skipped standard telluric correction.", notes)
     observed_fwhm = None
     arc_measurements = None
     if "observed_fwhm_angstrom" in parameters:
@@ -6013,6 +6065,13 @@ def generate_response_file(sci_dc_path, references, refpath, config, arc_ec_path
     header["FATALBIT"] = FATAL_EXTRACTION_BITS
     header["REFQALL"] = int(np.bitwise_or.reduce(result["quality"][result["valid"]])) & ~FATAL_EXTRACTION_BITS
     header["ERRMODEL"] = "MC_STAT_CONDITIONAL"
+    if telluric_result is not None:
+        write_telluric_header(header, telluric_result)
+        if telluric_result.applied:
+            header["HISTORY"] = (
+                f"Telluric ({telluric_result.mode}, "
+                f"PWV={telluric_result.pwv_zenith_mm:.2f} mm) applied before response fit."
+            )
     header["HISTORY"] = "Only observed/template overlap is calibrated; no response extrapolation."
     header["HISTORY"] = "Input marginal variance includes upstream master-calibration variance."
     header["HISTORY"] = "Cross-frame covariance from shared masters is not modeled."
@@ -6123,6 +6182,7 @@ def _group_response(file_list, star_coord, site):
         "native_mc": all(bool(spec.header.get("NATIVEMC", False)) for spec, _, _ in loaded),
         "extraction_covariance": all(bool(spec.header.get("EXTCOV", False)) for spec, _, _ in loaded),
         "quality": combined_quality, "global_warnings": global_warnings,
+        "telluric_prior": combine_group_prior(loaded),
     }
 
 
@@ -6265,8 +6325,25 @@ def _correct_one(path, front, back, target_coord, site, config, group_number, ta
     )
     if valid.sum() < 4:
         raise ResponseError("No common valid target/standard/template wavelength interval.")
+    telluric_result = None
+    tel_trans = np.ones(len(spectrum.wave), dtype=np.float64)
+    tcfg = config.get("Telluric") or {}
+    tel_enabled = True if tcfg.get("enabled") is None else bool(tcfg.get("enabled"))
+    if tel_enabled:
+        lut_path = tcfg.get("_resolved_lut_path") or str(ensure_telluric_lut(config))
+        lut = load_telluric_lut(Path(lut_path))
+        vhelio = float(spectrum.header.get("VHELIO", 0.0)) if spectrum.header.get("HELAPPLY", False) else 0.0
+        prior = interpolate_prior(front, back, weight)
+        telluric_result = fit_target_telluric(
+            spectrum.wave, spectrum.flux, valid, current_airmass, lut,
+            prior=prior, vhelio_ms=vhelio, config=config,
+        )
+        if telluric_result.applied:
+            tel_trans = telluric_result.transmission
+        else:
+            _warning(f"{Path(path).name}: telluric prior unavailable or invalid; skipped target telluric correction.", notes)
     calibrated = np.full(len(spectrum.wave), np.nan)
-    calibrated[valid] = spectrum.flux[valid] / response[valid]
+    calibrated[valid] = (spectrum.flux[valid] / tel_trans[valid]) / response[valid]
     normalization_mask, normalization_info = _relative_normalization_window(spectrum.wave, valid, config)
     normalization = float(np.median(calibrated[normalization_mask]))
     if not np.isfinite(normalization) or normalization <= 0:
@@ -6277,7 +6354,7 @@ def _correct_one(path, front, back, target_coord, site, config, group_number, ta
     )
     if not native_available:
         _warning(f"{Path(path).name}: native target variance provenance unavailable; normalization MC assumes independent saved bins.", notes)
-    corrected_draws = target_draws[:, valid] / response_draws[:, valid]
+    corrected_draws = (target_draws[:, valid] / tel_trans[None, valid]) / response_draws[:, valid]
     normalization_draws = np.median(corrected_draws[:, normalization_mask[valid]], axis=1)
     good_draws = np.isfinite(normalization_draws) & (normalization_draws > 0)
     if good_draws.sum() < max(8, math.ceil(len(identifiers) / 2)):
@@ -6325,6 +6402,13 @@ def _correct_one(path, front, back, target_coord, site, config, group_number, ta
     header["NREF2"] = back["nref"]
     header["MCSAMPLE"] = int(good_draws.sum())
     header["RESPSTAT"] = "SUCCESS"
+    if telluric_result is not None:
+        write_telluric_header(header, telluric_result)
+        if telluric_result.applied:
+            header["HISTORY"] = (
+                f"Telluric correction ({telluric_result.mode}, "
+                f"PWV={telluric_result.pwv_zenith_mm:.2f} mm) applied."
+            )
     header["HISTORY"] = "Relative flux and error are dimensionless; science wavelength grid retained."
     header["HISTORY"] = "Response/normalization Monte Carlo includes spectral correlation."
     header["HISTORY"] = "Nominal flux and every MC draw use the same fixed normalization window."
@@ -7294,6 +7378,11 @@ def main(obspath, configpath):
         n_frames = worker_count(config, len(frame_tasks), frame_bytes)
         journal.report['frame_memory_estimate_bytes'] = frame_bytes
         journal.report['frame_workers'] = n_frames
+        tcfg = config.get('Telluric') or {}
+        if True if tcfg.get('enabled') is None else bool(tcfg.get('enabled')):
+            lut_path = ensure_telluric_lut(config)
+            config.setdefault('Telluric', {})['_resolved_lut_path'] = str(lut_path)
+            journal.emit(f'Telluric LUT ready: {lut_path.name}')
         journal.emit(f'Processing {len(frame_tasks)} unique frames with {n_frames} workers')
         frame_results = {}
         for task, result in completed_jobs(process_single_frame_worker, list(frame_tasks.values()), n_frames):
