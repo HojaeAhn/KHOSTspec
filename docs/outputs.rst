@@ -11,6 +11,12 @@ then removes the working directory.
 
 Incomplete runs retain their working products and do not install a new completed
 product set. Publication and cleanup failures are recorded in the run manifest.
+On Windows, renames and deletions in these steps wait up to 60 s while
+antivirus, indexing, or sync software briefly holds a newly written file. If a
+failed publication leaves ``.<name>.<run_id>.staging`` or ``.previous`` beside
+the product directory, the next run for that directory stops until they are
+resolved: a staging copy can be deleted because its originals remain in the
+working directory, and a ``.previous`` directory holds the earlier products.
 Use separate observation, work, and output directories. Existing output
 collisions are handled by the controller's staged publication policy.
 

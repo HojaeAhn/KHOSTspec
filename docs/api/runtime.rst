@@ -15,6 +15,10 @@ Public interfaces and helpers
 
 .. autofunction:: file_sha256
 
+.. autofunction:: retry_windows_lock
+
+.. autofunction:: remove_tree
+
 .. autofunction:: write_json
 
 .. autofunction:: new_run

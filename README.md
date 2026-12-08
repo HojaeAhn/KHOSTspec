@@ -21,6 +21,7 @@ and response-corrected relative-flux spectra.
 | [docs/index.rst](docs/index.rst) | User guide and API reference source |
 | [tests/test_entrypoint.py](tests/test_entrypoint.py) | Portable command-line and delegation tests |
 | [tests/test_telluric.py](tests/test_telluric.py) | Portable telluric LUT, fitting, and covariance propagation tests |
+| [tests/test_publication_retry.py](tests/test_publication_retry.py) | Windows file-lock retries during publication and cleanup |
 
 Observation data, master darks, standard-star template spectra, and local
 validation archives are not bundled.
@@ -270,7 +271,7 @@ access required).
 | `lut_path` | Optional explicit path to a pre-built `.npz` LUT file |
 | `line_list_path` | Optional override path to `hitran_telluric_lines.csv.gz` |
 | `pressure_hpa`, `temperature_c` | Optional surface pressure in hPa (`null` derives it from `elevation`) and nominal temperature in Celsius (default `0.0`, rounded to 10 C in cache keys) |
-| `fwhm_grid` | Instrumental FWHM knots in Angstrom; default `[2.0, 3.0, 4.0, 5.0, 6.2, 7.5, 9.0]` |
+| `fwhm_grid` | Instrumental FWHM knots in Angstrom; default `[2.0, 3.0, 4.0, 5.0, 6.2, 7.5, 9.0, 10.5, 12.0]` |
 | `pwv_prior_rel_bound` | Allowed fractional `PWV` excursion around the interpolated standard prior; default `0.35` |
 | `dl_prior_bound_A` | Allowed `O2-B` topocentric flexure shift around the standard prior in Angstrom; default `1.00` |
 | `unmask_response_tellurics` | Unmask corrected telluric windows (`O2-B`, `H2O`, `H2O-6500`) during standard response fitting; default `true` |
@@ -305,7 +306,13 @@ reductions finish without failed stage events, the selected products are
 published to `<savepath>/<observation-directory-name>/`, verified, and the
 working directory is removed on successful cleanup. Incomplete runs retain
 their working products and do not publish a new completed product set.
-Publication and cleanup failures are recorded in the manifest.
+Publication and cleanup failures are recorded in the manifest. On Windows,
+renames and deletions in these steps wait up to 60 s while antivirus, indexing,
+or sync software briefly holds a newly written file. If a failed publication
+leaves `.<name>.<run_id>.staging` or `.previous` beside the product directory,
+the next run for that directory stops until they are resolved: a staging copy
+can be deleted because its originals remain in the working directory, and a
+`.previous` directory holds the earlier products.
 
 Use separate observation, working, and output directories. Existing output
 collisions are handled through the controller's staged publication policy.
@@ -343,7 +350,7 @@ and the recorded events rather than relying only on the presence of a file.
 ## Documentation
 
 The Sphinx documentation includes a user guide and a searchable API reference
-for all 239 module-level functions and classes. API descriptions and signatures
+for all 241 module-level functions and classes. API descriptions and signatures
 are read directly from the current source and docstrings.
 
 Build the HTML site from the repository root:
@@ -410,9 +417,9 @@ python -m pip install -r requirements-dev.txt
 python -m pytest tests
 ```
 
-The public test suite contains 18 portable tests covering path handling, the
-entry module's delegation API, and the telluric LUT, fitting, and covariance
-propagation module. It does not require observation files.
+The public test suite contains 26 portable tests covering path handling, the
+entry module's delegation API, telluric LUT/fitting/covariance propagation, and
+Windows publication/cleanup file-lock retries. It does not require observation files.
 
 The pre-release local review also passed 308 regression tests. Refactoring
 was checked on two real observation strips, each 61 by 6,216 pixels, with 256 Monte Carlo

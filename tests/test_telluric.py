@@ -38,7 +38,7 @@ def sample_lut(tmp_path_factory):
         "Telluric": {
             "lut_cache_dir": str(cache_dir),
             "temperature_c": 0.0,
-            "fwhm_grid": [3.0, 5.0, 7.0],
+            "fwhm_grid": [3.0, 5.0, 7.5, 10.0, 12.0],
         },
     }
     lut_path = telluric.ensure_telluric_lut(cfg)
@@ -270,13 +270,38 @@ def test_time_weighted_prior_boundary_flags_and_header_cards(sample_lut):
     interp_fallback = telluric.interpolate_prior(front, back, weight=0.25)
     assert interp_fallback["pwv"] == pytest.approx(5.0)
 
-    # Standard fit without H2O-7200 coverage flags PWV_ASSUMED and sets pwv_fitted=False.
+    # Verify default FWHM grid reaches 12 A for red-edge defocus.
+    assert telluric.DEFAULT_FWHM_GRID[-1] == pytest.approx(12.0)
+
+    # Standard fit without H2O-7200 coverage flags PWV_ASSUMED and is excluded from combine_group_prior.
     w_short = np.arange(6800.0, 7000.0, 1.5)
     res_no_h2 = telluric.fit_standard_telluric(w_short, np.ones_like(w_short), np.ones(len(w_short), bool), 3.1, sample_lut)
     assert res_no_h2.applied
     assert not res_no_h2.pwv_fitted
     assert "PWV_ASSUMED" in res_no_h2.flags
     assert "O2_GRID_HI" in res_no_h2.flags
+
+    hdr_assumed = fits.Header({"JD": 2460000.15})
+    telluric.write_telluric_header(hdr_assumed, res_no_h2)
+    spec_assumed = _DummySpectrum(np.arange(4.0), np.ones(4), np.ones(4), np.ones(4, bool), header=hdr_assumed)
+    assert telluric.combine_group_prior([(spec_assumed, None, None)]) is None
+    # When mixed with a valid standard, the PWV_ASSUMED frame is ignored rather than poisoning the median.
+    mixed = telluric.combine_group_prior([(spec_assumed, None, None), (spec_b, None, None)])
+    assert mixed["pwv"] == pytest.approx(8.0)
+
+    # Target fit without H2O-7200 coverage marks pwv_fitted=False and flags PWV_PRIOR_ONLY.
+    tgt_short = telluric.fit_target_telluric(
+        w_short, np.ones_like(w_short), np.ones(len(w_short), bool), 1.3, sample_lut, prior=interp_jd
+    )
+    assert tgt_short.applied
+    assert not tgt_short.pwv_fitted
+    assert "PWV_PRIOR_ONLY" in tgt_short.flags
+    hdr_short = fits.Header()
+    with warnings.catch_warnings(record=True) as caught_short:
+        warnings.simplefilter("always")
+        telluric.write_telluric_header(hdr_short, tgt_short)
+    assert not [w for w in caught_short if issubclass(w.category, fits.verify.VerifyWarning)]
+    assert "Prior zenith PWV" in hdr_short.comments["TELPWV"]
 
     # Missing prior or invalid airmass cleanly returns applied=False.
     wave = np.arange(6800.0, 7350.0, 1.5)

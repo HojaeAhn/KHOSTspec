@@ -15,6 +15,8 @@ import os
 import platform
 import re
 import shutil
+import stat
+import sys
 import time
 import uuid
 import warnings
@@ -6526,6 +6528,65 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+# Windows refuses to rename or delete a file, or to rename a directory containing
+# one, while another process holds it open: ERROR_ACCESS_DENIED (5),
+# ERROR_SHARING_VIOLATION (32) or ERROR_LOCK_VIOLATION (33). Antivirus scanners,
+# the search indexer and sync clients open newly written files for a moment, so
+# run reports, publication and cleanup retry these errors before reporting them.
+WINDOWS_LOCK_ERRORS = frozenset({5, 32, 33})
+# ERROR_DIR_NOT_EMPTY: a deleted file stays listed until the last scanner handle
+# closes, so removing its directory can fail briefly during cleanup.
+WINDOWS_DIR_NOT_EMPTY = 145
+WINDOWS_LOCK_RETRY_SECONDS = 60.0
+
+
+def retry_windows_lock(operation, *args, timeout=None, codes=WINDOWS_LOCK_ERRORS):
+    """Call ``operation(*args)``, retrying while Windows reports a transient lock.
+
+    Errors outside ``codes``, and every error on other platforms, are raised at
+    once. After ``timeout`` seconds (default ``WINDOWS_LOCK_RETRY_SECONDS``) the
+    last error is raised with a note that another program kept a file open.
+    """
+    timeout = WINDOWS_LOCK_RETRY_SECONDS if timeout is None else float(timeout)
+    deadline = time.monotonic() + timeout
+    delay = 0.05
+    while True:
+        try:
+            return operation(*args)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) not in codes:
+                raise
+            if time.monotonic() + delay > deadline:
+                exc.strerror = (f'{exc.strerror} (still locked after {timeout:g} s: another program, '
+                                'such as antivirus, the search indexer, a sync client or a viewer, '
+                                'kept a file open)')
+                raise
+        time.sleep(delay)
+        delay = min(2.0 * delay, 2.0)
+
+
+def remove_tree(path, timeout=None):
+    """Delete a directory tree, clearing read-only flags and waiting out transient Windows locks."""
+    def handler(function, failed, error):
+        exc = error[1] if isinstance(error, tuple) else error
+        if isinstance(exc, FileNotFoundError):
+            return
+        if function not in (os.unlink, os.remove, os.rmdir) or not isinstance(exc, OSError):
+            raise exc
+        if os.name == 'nt' and isinstance(exc, PermissionError):
+            try:
+                os.chmod(failed, stat.S_IWRITE)  # Clear the read-only attribute.
+            except OSError:
+                pass
+        retry_windows_lock(function, failed, timeout=timeout,
+                           codes=WINDOWS_LOCK_ERRORS | {WINDOWS_DIR_NOT_EMPTY})
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=handler)
+    else:
+        shutil.rmtree(path, onerror=handler)
+
+
 def write_json(path, payload):
     """Atomically replace one JSON report inside the current run directory."""
     path = Path(path)
@@ -6533,14 +6594,7 @@ def write_json(path, payload):
     temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False,
                                     default=json_default), encoding="utf-8")
     # Windows indexers may briefly hold a newly written report open.
-    for attempt in range(7):
-        try:
-            temporary.replace(path)
-            break
-        except PermissionError as exc:
-            if getattr(exc, 'winerror', None) not in {5, 32, 33} or attempt == 6:
-                raise
-            time.sleep(0.02 * 2**attempt)
+    retry_windows_lock(temporary.replace, path, timeout=10.0)
 
 
 def new_run(config, observations):
@@ -6692,7 +6746,7 @@ def publication_workspace(products, run_id):
         yield stage, backup
     finally:
         os.close(descriptor)
-        lock.unlink(missing_ok=True)
+        retry_windows_lock(lambda: lock.unlink(missing_ok=True))
 
 
 def preserve_unmanaged_products(products, stage):
@@ -6731,7 +6785,11 @@ def preserve_unmanaged_products(products, stage):
 
 
 def install_products(stage, products, backup):
-    """Install a verified date archive and restore the previous one if installation fails."""
+    """Install a verified date archive and restore the previous one if installation fails.
+
+    Windows cannot rename a directory while any file inside it is open, and
+    scanners open the freshly staged files, so each rename waits out such locks.
+    """
     stage, products, backup = Path(stage), Path(products), Path(backup)
     checked_archive_tree(stage, products.parent)
     if backup.parent.resolve() != products.parent.resolve() or backup.exists():
@@ -6739,13 +6797,13 @@ def install_products(stage, products, backup):
     had_previous = products.exists()
     if had_previous:
         checked_archive_tree(products, products.parent)
-        products.rename(backup)
+        retry_windows_lock(products.rename, backup)
     try:
-        stage.rename(products)
+        retry_windows_lock(stage.rename, products)
     except BaseException:
         if had_previous:
             try:
-                backup.rename(products)
+                retry_windows_lock(backup.rename, products)
             except OSError as restore_error:
                 raise RuntimeError(f'Could not restore the previous archive; recover it from {backup}') from restore_error
         raise
@@ -6766,7 +6824,7 @@ def cleanup_run_work(work, products, work_root, run_id):
     manifest = json.loads((target / 'run_manifest.json').read_text(encoding='utf-8'))
     if manifest.get('run_id') != run_id:
         raise ValueError(f"Run identity does not match cleanup directory: {target}")
-    shutil.rmtree(target)
+    remove_tree(target)
 
 
 class RunJournal:
@@ -6927,7 +6985,7 @@ class RunJournal:
                 self.log_path = self.products / self.log_path.name
                 try:
                     if backup.exists():
-                        shutil.rmtree(checked_archive_tree(backup, self.products.parent))
+                        remove_tree(checked_archive_tree(backup, self.products.parent))
                     self.finish_work_cleanup()
                 except Exception as exc:
                     self.record_storage_failure('cleanup', exc)
@@ -6942,7 +7000,7 @@ class RunJournal:
                 self.record_storage_failure('publication', exc)
             if stage is not None and stage.exists():
                 try:
-                    shutil.rmtree(checked_archive_tree(stage, self.products.parent))
+                    remove_tree(checked_archive_tree(stage, self.products.parent))
                 except (OSError, ValueError) as cleanup_error:
                     self.report['publication']['recovery_directory'] = str(stage)
                     self.emit(f'Publication temporary files retained at {stage}: {cleanup_error}')

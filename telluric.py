@@ -67,7 +67,7 @@ SQRT_2LN2 = math.sqrt(2.0 * math.log(2.0))
 # Default LUT parameter grids covering high-humidity summer nights and red-edge defocus.
 DEFAULT_O2_X_GRID = (0.5, 0.8, 1.0, 1.25, 1.55, 1.9, 2.3, 2.8)
 DEFAULT_H2O_PWV_GRID = (0.0, 1.0, 2.5, 5.0, 8.5, 13.0, 19.0, 27.0, 38.0, 52.0, 72.0, 95.0)
-DEFAULT_FWHM_GRID = (2.0, 3.0, 4.0, 5.0, 6.2, 7.5, 9.0)
+DEFAULT_FWHM_GRID = (2.0, 3.0, 4.0, 5.0, 6.2, 7.5, 9.0, 10.5, 12.0)
 
 # Continuous full-range synthesis grids covering the entire bundled HITRAN2020 table:
 #   species -> (nu_lo_cm1, nu_hi_cm1, dnu_cm1, mass_amu, q_exp)
@@ -1120,6 +1120,7 @@ def _collect_boundary_flags(
     dl_at_bound: bool = False,
     pwv_at_bound: bool = False,
     pwv_assumed: bool = False,
+    pwv_prior_only: bool = False,
 ) -> Tuple[str, ...]:
     """Assemble provenance flags whenever fitted values hit LUT or search limits.
 
@@ -1139,6 +1140,8 @@ def _collect_boundary_flags(
         Whether target ``PWV`` hit its prior-relative bound.
     pwv_assumed : bool, optional
         Whether ``PWV`` fell back to an assumed default because ``H2O-7200`` lacked pixels.
+    pwv_prior_only : bool, optional
+        Whether target ``PWV`` retained the bracketing prior because ``H2O-7200`` lacked pixels.
 
     Returns
     -------
@@ -1152,6 +1155,8 @@ def _collect_boundary_flags(
         flags.append("O2_GRID_HI")
     if pwv_assumed:
         flags.append("PWV_ASSUMED")
+    elif pwv_prior_only:
+        flags.append("PWV_PRIOR_ONLY")
     elif pwv_eff >= float(lut.h2o_pwv_grid[-1]) - 1e-3:
         flags.append("PWV_GRID_HI")
     fw_min, fw_max = float(lut.fwhm_grid[0]), float(lut.fwhm_grid[-1])
@@ -1412,9 +1417,11 @@ def fit_target_telluric(
     best_dl_h2 = p_dl_h2 + (best_dl_o2 - p_dl_o2)
     best_pwv_eff = pwv_nom_eff
     pwv_at_bound = False
+    pwv_fitted = False
 
     sel_h2 = ok & (wt >= 7166.0) & (wt <= 7325.0)
     if sel_h2.sum() >= 20:
+        pwv_fitted = True
         wh2 = wt[sel_h2]
         hp_obs = _log_highpass(wh2, np.log(np.maximum(fl[sel_h2], 1e-30)), half_win_A=16.0)
 
@@ -1449,6 +1456,20 @@ def fit_target_telluric(
             err = float(np.dot(diff, diff))
             if err < best_ep:
                 best_ep, best_pwv_eff = err, float(pe)
+        # Second-pass local refinement removes coarse 5% grid discretization error.
+        if len(pwv_cands) > 1:
+            step = float(pwv_cands[1] - pwv_cands[0])
+            fine_lo = max(pe_lo, best_pwv_eff - step)
+            fine_hi = min(pe_hi, best_pwv_eff + step)
+            if fine_hi > fine_lo + 1e-6:
+                for pe in np.linspace(fine_lo, fine_hi, 9):
+                    wg, prof = _interpolate_lut_profile(lut, "h2o", float(pe), fw_h2)
+                    tm = np.interp(wh2_sh, wg, prof, left=1.0, right=1.0)
+                    hp_mod = _log_highpass(wh2, np.log(np.maximum(tm, 0.1)), half_win_A=16.0)
+                    diff = hp_obs - hp_mod
+                    err = float(np.dot(diff, diff))
+                    if err < best_ep:
+                        best_ep, best_pwv_eff = err, float(pe)
         if pwv_rel_bound > 1e-6 and pe_hi > pe_lo + 1e-3:
             if best_pwv_eff <= pe_lo + 1e-3 or best_pwv_eff >= pe_hi - 1e-3:
                 pwv_at_bound = True
@@ -1462,6 +1483,7 @@ def fit_target_telluric(
         dl_at_bound=dl_at_bound,
         pwv_at_bound=pwv_at_bound,
         pwv_assumed=False,
+        pwv_prior_only=(not pwv_fitted),
     )
 
     trans = _evaluate_transmission(
@@ -1479,7 +1501,7 @@ def fit_target_telluric(
         lut_name=lut.path.name,
         applied=True,
         flags=flags,
-        pwv_fitted=True,
+        pwv_fitted=pwv_fitted,
     )
 
 
@@ -1592,6 +1614,10 @@ def combine_group_prior(loaded_responses: Sequence[Tuple]) -> Optional[Dict[str,
     for spec, _, _ in loaded_responses:
         if not bool(spec.header.get("TELCORR", False)):
             continue
+        # Skip standards whose H2O-7200 window was unfitted (assumed fallback PWV).
+        flag_tokens = {tok.strip() for tok in str(spec.header.get("TELFLAG", "")).split(",") if tok.strip()}
+        if "PWV_ASSUMED" in flag_tokens:
+            continue
         for key, hdr_key in key_map:
             if hdr_key in spec.header and math.isfinite(float(spec.header[hdr_key])):
                 collected[key].append(float(spec.header[hdr_key]))
@@ -1675,7 +1701,12 @@ def write_telluric_header(header, result: TelluricResult) -> None:
         Telluric fit result returned by :func:`fit_standard_telluric` or
         :func:`fit_target_telluric`.
     """
-    pwv_comment = "Retrieved zenith PWV (mm)" if result.pwv_fitted else "Assumed zenith PWV (mm), not fitted"
+    if result.pwv_fitted:
+        pwv_comment = "Retrieved zenith PWV (mm)"
+    elif "PWV_PRIOR_ONLY" in result.flags:
+        pwv_comment = "Prior zenith PWV (mm), not fitted"
+    else:
+        pwv_comment = "Assumed zenith PWV (mm), not fitted"
     flag_str = ",".join(result.flags)[:44] if result.flags else "NONE"
     header["TELCORR"] = (bool(result.applied), "HITRAN2020 LUT telluric correction")
     header["TELPWV"] = (round(float(result.pwv_zenith_mm), 3), pwv_comment)

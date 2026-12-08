@@ -15,6 +15,7 @@
 /tests/*
 !/tests/test_entrypoint.py
 !/tests/test_telluric.py
+!/tests/test_publication_retry.py
 !/docs/
 /docs/*
 !/docs/*.rst

@@ -64,7 +64,7 @@ Telluric:
     lut_cache_dir: null  # null stores shared .npz LUT files in telluric_cache/ beside telluric.py.
     pressure_hpa: null  # Optional explicit surface pressure in hPa; null derives it from elevation.
     temperature_c: 0.0  # Nominal surface temperature in Celsius (rounded to 10 C in cache keys).
-    fwhm_grid: [2.0, 3.0, 4.0, 5.0, 6.2, 7.5, 9.0]  # Instrumental FWHM knots in Angstrom.
+    fwhm_grid: [2.0, 3.0, 4.0, 5.0, 6.2, 7.5, 9.0, 10.5, 12.0]  # Instrumental FWHM knots in Angstrom.
     pwv_prior_rel_bound: 0.35  # Allowed fractional PWV drift around the standard prior (+/-35%).
     dl_prior_bound_A: 1.00  # Allowed O2-B wavelength flexure shift around the standard prior in Angstrom.
     unmask_response_tellurics: true  # Unmask corrected telluric bands during response spline fitting.

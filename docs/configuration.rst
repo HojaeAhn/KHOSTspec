@@ -159,10 +159,10 @@ Telluric correction
        ``elevation``) and nominal surface temperature in Celsius (default ``0.0``).
    * - ``fwhm_grid``
      - Instrumental FWHM knots in Angstrom; default
-       ``[2.0, 3.0, 4.0, 5.0, 6.2, 7.5, 9.0]``.
+       ``[2.0, 3.0, 4.0, 5.0, 6.2, 7.5, 9.0, 10.5, 12.0]``.
    * - ``pwv_prior_rel_bound``
      - Allowed fractional ``PWV`` excursion around the interpolated standard-star
-       prior in ``3C+3B`` hybrid fitting; default ``0.35``.
+       prior in hybrid target fitting; default ``0.35``.
    * - ``dl_prior_bound_A``
      - Allowed ``O2-B`` topocentric flexure shift in Angstrom around the
        standard-star prior; default ``1.00``.
