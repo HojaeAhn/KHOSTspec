@@ -122,6 +122,22 @@ Response and normalization
      - Response Monte Carlo base seed; default ``42``.
    * - ``match_resolution``
      - Match observation and template resolution when supported; default ``true``.
+   * - ``lsf_mode``
+     - ``auto`` (default), ``chromatic`` (require cross-convolution), or
+       ``legacy`` (use the previous matcher).
+   * - ``pickles_resolving_power``
+     - Assumed resolving power for Pickles spectra without an explicit
+       resolution. The default is 500.
+   * - ``common_sigma_A``, ``min_lsf_mass``
+     - Additional Gaussian sigma on both spectra in Angstrom, and minimum
+       usable kernel area fraction. The example uses 2.0 and 0.98.
+   * - ``balmer_widths_A``
+     - Half-widths in air Angstrom. Each named entry overrides the matching
+       mask in ``lines``. Zero removes that mask.
+   * - ``balmer_min_fwhm``, ``balmer_track_centroid``
+     - Set a minimum half-width in local FWHM units or shift the mask by
+       the local centroid offset. Both options require a fitted LSF and
+       are disabled by default.
    * - ``observed_fwhm_angstrom``
      - Optional fixed observed spectral FWHM instead of the arc estimate.
    * - ``relflux_norm_window``
@@ -134,6 +150,28 @@ Response and normalization
 Use consistent extraction and response draw counts: downstream propagation
 uses their common sample IDs. Legacy ``Resgen.lambda``, ``pvalue``, and
 ``dualyn`` options are not used by the current response-file pipeline.
+
+With resolution matching enabled, ``auto`` uses one arc per standard and
+requires a template FWHM or resolving power, with the Pickles assumption
+above. If this information is unavailable or the lamp has too few usable
+lines, it uses the previous matcher. A different wavelength polynomial in
+the two files raises an error. Use ``chromatic`` for a strict run and keep
+``match_resolution`` enabled. A fixed ``observed_fwhm_angstrom`` selects
+the previous matcher in ``auto`` and is incompatible with ``chromatic``.
+
+The chromatic defaults use 49 cubic spline intervals. The Balmer half-widths
+from H-alpha through H10 are 0, 16, 30, 0, 58, 6, 22 and 8 Angstrom.
+Explicit ``order`` and ``lines`` settings are retained. When migrating an
+existing configuration, copy the desired ``Resgen`` settings from
+``config.example.yaml`` and preserve the instrument-specific settings.
+
+In a ``.res.fits`` file, ``LSFMODE=SPLIT_XCONV`` identifies the asymmetric
+solution. ``LSF_GRID`` records FWHM, skewness (positive for a longer red
+wing), centroid offset and support. ``ARC_LSF`` records lamp measurements.
+In ``LSF_NODES``, ``FITTED=0`` flags a window that relied on the lamp prior.
+``RESP_MASKS`` lists the actual excluded intervals. Uncertainty draws hold
+the fitted LSF and masks fixed. The matching applies to the standard and
+template only, leaving the science spectrum at its observed resolution.
 
 Telluric correction
 -------------------

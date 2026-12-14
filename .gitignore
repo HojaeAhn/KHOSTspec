@@ -16,6 +16,7 @@
 !/tests/test_entrypoint.py
 !/tests/test_telluric.py
 !/tests/test_publication_retry.py
+!/tests/test_chromatic_response.py
 !/docs/
 /docs/*
 !/docs/*.rst

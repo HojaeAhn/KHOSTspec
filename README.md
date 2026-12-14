@@ -239,6 +239,17 @@ blocks are separate from the profile-training bins and Monte Carlo draw batches.
 
 ### Response and normalization
 
+For each standard exposure, `Resgen.lsf_mode: auto` fits the corresponding
+arc and uses the standard's absorption features to constrain the blue end.
+It cross-convolves the standard and template at the local resolution.
+The science spectrum keeps its native line profiles. Look for
+`LSFMODE=SPLIT_XCONV` in the response header and inspect `LSF_GRID`,
+`LSF_NODES`, `ARC_LSF`, and `RESP_MASKS` for the fitted parameters.
+Use `chromatic` to require this method or `legacy` to select the previous
+matcher. Pickles spectra without a supplied width use an assumed resolving
+power of 500. Other libraries require explicit resolution information for
+cross-convolution. See [response settings](docs/configuration.rst).
+
 | `Resgen` key | Meaning |
 | --- | --- |
 | `mc_samples` | Monte Carlo draw count; default `256`, minimum `8` |

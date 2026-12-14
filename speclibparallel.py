@@ -5800,29 +5800,526 @@ def _spline_fit(wave, ratio, variance, support, lines, order, clip_sigma, n_iter
     return result, valid, normalizer, len(models)
 
 
-def _prepare_response(observed, template, observed_fwhm=None, match_lsf=True):
+# Wavelength-dependent response transfer. Adapted from the archived lamp measurements.
+from scipy.ndimage import median_filter as _clsf_median_filter
+from scipy.special import ndtr as _clsf_ndtr
+from scipy.optimize import leastsq as _clsf_leastsq, least_squares as _clsf_ls
+
+_clsf_HALF = np.sqrt(2 * np.log(2))
+_clsf_MAX_GAP = 450.0
+
+
+def _clsf_coefficients(header):
+    """Identify a detector extraction by all stored wavelength-polynomial coefficients."""
+    keys = sorted((key for key in header if key.startswith("WLCAL") and key[5:].isdigit()),
+                  key=lambda key: int(key[5:]))
+    if len(keys) < 2 or keys != [f"WLCAL{i}" for i in range(len(keys))]:
+        raise ResponseError("Missing wavelength-calibration coefficients")
+    values = tuple(float(header[key]) for key in keys)
+    if not np.all(np.isfinite(values)):
+        raise ResponseError("Nonfinite wavelength-calibration coefficients")
+    return values
+
+
+def _check_response_arc(arc_path, observed):
+    """Reject a mismatched wavelength solution before either arc estimator can use it."""
+    try:
+        header = fits.getheader(arc_path, "FLUX_ADU")
+        coefficients = _clsf_coefficients(header)
+    except (KeyError, OSError, ValueError) as exc:
+        raise ResponseError(f"Cannot read response arc {arc_path}: {exc}") from exc
+    if "WLCAL0" in observed.header and coefficients != _clsf_coefficients(observed.header):
+        raise ResponseError("Arc wavelength polynomial does not match the comparison exposure")
+
+
+def _clsf_gaussian_residual(params, dx, level):
+    """Return residuals of the symmetric Gaussian and constant baseline used by wavecal."""
+    background, amplitude, center, sigma = params
+    return background + amplitude * np.exp(-0.5 * ((dx - center) / sigma) ** 2) - level
+
+
+def _clsf_split_residual(params, dx, level):
+    """Return residuals of a two-piece Gaussian above a locally sloping baseline."""
+    background, slope, amplitude, mode, left, right = params
+    sigma = np.where(dx < mode, left, right)
+    return background + slope*dx + amplitude*np.exp(-0.5*((dx-mode)/sigma)**2) - level
+
+
+def _clsf_fit_line(wave, flux, valid, lab, neighbors, window, dispersion_poly):
+    """Measure both wings in air Å, separate local background, and reproduce symmetric centering."""
+    # Mask neighboring laboratory lines by delimiting at their midpoints.
+    lo = max(lab - 28.0, (lab + neighbors[0])/2)
+    hi = min(lab + 28.0, (lab + neighbors[1])/2)
+    a, b = np.searchsorted(wave, [lo, hi])
+    if a == 0 or b == len(wave) or b-a < 14 or not valid[a:b].all():
+        return None
+    x, y = wave[a:b] - lab, flux[a:b]
+    core = np.flatnonzero(abs(x) < 4)
+    if len(core) < 2:
+        return None
+    k = core[np.argmax(y[core])]
+    if k <= 1 or k >= len(y)-2 or y[k] < max(y[k-1],y[k+1]):
+        return None
+    bg = np.percentile(y, 12)
+    height = y[k] - bg
+    noise = max(1.0, np.median(abs(np.diff(y, 2)))/1.65)
+    if height < 18*noise:
+        return None
+    left, right = k, k
+    while left > 0 and y[left] > bg+0.5*height:
+        left -= 1
+    while right < len(y)-1 and y[right] > bg+0.5*height:
+        right += 1
+    wl = max(0.7, (x[k]-x[left])/_clsf_HALF)
+    wr = max(0.7, (x[right]-x[k])/_clsf_HALF)
+    # Fit the core and wings but exclude unrelated features in distant tails.
+    use = (x >= x[k]-max(6.,4.2*wl)) & (x <= x[k]+max(6.,4.2*wr))
+    if use.sum() < 12:
+        return None
+    xx, yy = x[use], y[use]
+    result, _, _, _, status = _clsf_leastsq(_clsf_split_residual, [bg,0.,height,x[k],wl,wr],
+                                      args=(xx,yy), full_output=True, maxfev=700)
+    background, slope, amp, mode, sl, sr = result
+    sl, sr = abs(sl), abs(sr)
+    fwhm = _clsf_HALF*(sl+sr)
+    asymmetry = (sr-sl)/(sr+sl)
+    if (status not in (1,2,3,4) or abs(mode)>3.9 or min(sl,sr)<0.4 or not 1.3<fwhm<30
+            or abs(asymmetry) > .68 or amp < 20*noise or abs(slope)*fwhm/amp>.25
+            or (mode-xx[0])<1.85*sl or (xx[-1]-mode)<1.85*sr):
+        return None
+    error = np.sqrt(np.mean((_clsf_split_residual(result,xx,yy)/amp)**2))
+    if error > .060:
+        return None
+    # Validate actual measured half-height crossings independently of the fitted shape.
+    above = yy-(background+slope*xx)-amp/2
+    peak = np.argmin(abs(xx-mode))
+    lidx = np.flatnonzero(above[:peak] < 0)
+    ridx = np.flatnonzero(above[peak:] < 0) + peak
+    if not lidx.size or not ridx.size:
+        return None
+    l, r = lidx[-1], ridx[0]
+    direct = (np.interp(0., above[r-1:r+1][::-1],xx[r-1:r+1][::-1])
+              - np.interp(0.,above[l:l+2],xx[l:l+2]))
+    if abs(direct/fwhm-1)>.20:
+        return None
+    # Fit symmetric Gaussian in detector pixels on the wavecal's exact pixel window.
+    pix = a+k
+    dx = np.arange(-window,window+1,dtype=float)
+    if pix<window or pix+window>=len(wave) or not valid[pix-window:pix+window+1].all():
+        return None
+    counts = flux[pix-window:pix+window+1]
+    base = min(counts[0],counts[-1])
+    gp, _, _, _, status = _clsf_leastsq(_clsf_gaussian_residual,[base,counts[window]-base,0.,1.],
+                                  args=(dx,counts),full_output=True,maxfev=700)
+    if status not in (1,2,3,4) or abs(gp[2])>window or abs(gp[3])>window or gp[1]<=0:
+        return None
+    gaussian_center = np.polynomial.polynomial.polyval(pix+gp[2],dispersion_poly)
+    offset = lab+mode-gaussian_center
+    if abs(offset)>.47*fwhm or abs(gaussian_center-lab)>2.75:
+        return None
+    return np.array([lab, gaussian_center, fwhm, asymmetry, offset/fwhm, error, direct])
+
+
+def _clsf_smooth_parameters(raw):
+    """Suppress isolated lamp-line fits by a short robust median in wavelength order."""
+    return np.column_stack([_clsf_median_filter(raw[:,j],size=3,mode="nearest") for j in (2,3,4)])
+
+
+def _clsf_measure(arc, catalog, window):
+    """Resolve Ne-Ar line-specific widths, signed wing imbalance and peak offset."""
+    with fits.open(arc,memmap=False) as hdus:
+        hdu = hdus["FLUX_ADU"]
+        poly = _clsf_coefficients(hdu.header)
+        flux = np.asarray(hdu.data,float)
+        wave = np.polynomial.polynomial.polyval(np.arange(len(flux)),poly)
+        valid = (hdus["MASK"].data==0)&np.isfinite(flux)
+    values = []
+    for previous, lab, following in zip(np.r_[-np.inf,catalog[:-1]],catalog,np.r_[catalog[1:],np.inf]):
+        result = _clsf_fit_line(wave,flux,valid,lab,(previous,following),window,poly)
+        if result is not None:
+            values.append(result)
+    rows = np.asarray(values)
+    if len(rows)<12:
+        raise ResponseError(f"Fewer than 12 resolved lamp lines in {arc}: {len(rows)}")
+    # Exclude isolated width excursions attributable to unresolved multiple lines.
+    baseline = _clsf_median_filter(rows[:,2],size=5,mode="nearest")
+    return rows[abs(np.log(rows[:,2]/baseline)) < .27]
+
+
+def _clsf_standardized_skewness(left, right):
+    """Return the standardized third central moment of the normalized split-normal profile."""
+    mean = np.sqrt(2/np.pi)*(right-left)
+    second = left**2 - left*right + right**2
+    third = 2*np.sqrt(2/np.pi)*(right-left)*(left**2+right**2)
+    return (third - 3*mean*second + 2*mean**3)/(second-mean**2)**1.5
+
+
+_CLSF_SQ = np.sqrt(2.0 / np.pi)
+_CLSF_F = 2.0 * _clsf_HALF
+_CLSF_WINDOWS = (
+    (3860., 3774., 3907.), (3955., 3908., 4008.), (4102., 4025., 4179.),
+    (4336., 4250., 4426.), (4861., 4780., 4940.), (5180., 5085., 5275.),
+    (6563., 6450., 6665.),
+)
+
+
+def _clsf_cdf(dx, left, right):
+    """Evaluate the normalized two-piece normal CDF about the mode, positive to the red."""
+    short = dx < 0.
+    s = np.where(short, left, right)
+    return (2. * s * _clsf_ndtr(dx / s) + np.where(short, 0., left - right)) / (left + right)
+
+
+def _clsf_operator(source_wave, destination, valid, left, right, centroid, truncate=5.5):
+    """Integrate local line profiles over real source cells and return pre-normalization mass.
+
+    A positive line displacement shifts a feature to a longer wavelength.
+    The CDF arguments reverse the source-cell edges because the convolution
+    kernel is a density in output minus input wavelength. Rows contain no
+    contribution from a masked cell. The caller must reject low-support rows.
+    """
+    x = np.asarray(destination, float)
+    edges = bin_edges(source_wave)
+    left, right, center, _ = np.broadcast_arrays(left, right, centroid, x)
+    if (x.ndim != 1 or not np.isfinite(left+right+center+x).all()
+            or np.any(left <= 0.) or np.any(right <= 0.) or truncate <= 0.):
+        raise ValueError("Invalid two-piece response kernel")
+    valid = np.asarray(valid, bool)
+    if valid.shape != (len(edges)-1,):
+        raise ValueError("Mismatched validity mask")
+    mode = center - _CLSF_SQ * (right-left)
+    origin = x - mode
+    lo = np.maximum(0, np.searchsorted(edges, origin - truncate * right, side="right") - 1)
+    hi = np.minimum(len(valid), np.searchsorted(edges, origin + truncate * left))
+    n = np.maximum(0, hi-lo)
+    ptr = np.r_[0, np.cumsum(n)]
+    row = np.repeat(np.arange(len(n)), n)
+    col = np.arange(len(row)) + (lo-ptr[:-1])[row]
+    good = valid[col]
+    row, col = row[good], col[good]
+    a, b, d = left[row], right[row], origin[row]
+    weight = np.maximum(0., _clsf_cdf(d-edges[col],a,b) - _clsf_cdf(d-edges[col+1],a,b))
+    mass = np.bincount(row, weights=weight, minlength=len(x))
+    values = np.divide(weight, mass[row], out=np.zeros_like(weight), where=mass[row]>0.)
+    result = sparse.csr_matrix((values,(row,col)), shape=(len(x),len(valid)))
+    result.eliminate_zeros()
+    return result, mass
+
+
+def _clsf_profile_window(wave, signal, valid, template, common, limits, prior, fit_shape):
+    """Estimate an effective alignment from features after projecting out log throughput.
+
+    Depth is a nuisance parameter for fitting the line geometry only. The
+    response ratio always uses the unaltered template intensities. The
+    regularization prevents a featureless standard from defining an LSF.
+    """
+    node, low, high = limits
+    prior_width, prior_asym, prior_center = prior
+    use = np.flatnonzero((wave >= low) & (wave < high) & valid & np.isfinite(signal) & (signal > 0))
+    fallback = [node, *prior, 1., 0., 0., 0., 0.]
+    if len(use) < 35 or np.ptp(wave[use]) < 0.58*(high-low):
+        return fallback
+    select = use[::max(1, int(round(2.0/np.median(np.diff(wave)))))]
+    smooth = common[select].tocsr()
+    j = np.unique(smooth.indices)
+    if not len(j):
+        return fallback
+    smooth = smooth[:,j]
+    src = np.flatnonzero((template.wave >= low-135.) & (template.wave <= high+135.))
+    if len(src) < 10 or not np.all(template.valid[src]):
+        return fallback
+    edges = bin_edges(template.wave)[src[0]:src[-1]+2]
+    # Truncating a feature at the library edge would mimic a shifted absorption line.
+    margin = 3.0 * prior_width + abs(prior_center)
+    if edges[0] > wave[j[0]] - margin or edges[-1] < wave[j[-1]] + margin:
+        return fallback
+    diff = wave[j,None] - edges[None,:]
+    tpl = template.flux[src]
+    t = 2.*(wave[select]-low)/(high-low)-1.
+    q = np.linalg.qr(np.column_stack((np.ones(len(t)), t, t*t)))[0]
+    def project(f):
+        """Remove a quadratic continuum without fitting an absolute flux scale."""
+        y = np.log(np.maximum(f, np.finfo(float).tiny))
+        return y-q@(q.T@y)
+    y = project(signal[select])
+    def templ(fwhm, asym, delta):
+        """Predict the broadened template on exactly the observed comparison samples."""
+        a = fwhm*(1.-asym)/_CLSF_F
+        b = fwhm*(1.+asym)/_CLSF_F
+        cdf = _clsf_cdf(diff-(delta-_CLSF_SQ*(b-a)),a,b)
+        return project(smooth@((cdf[:,:-1]-cdf[:,1:])@tpl))
+    y0 = templ(*prior)
+    rms0 = np.sqrt(np.mean((y-y0)**2))
+    if np.std(y0)<.003 or np.std(y)<.003:
+        return [node,*prior,1.,rms0,rms0,len(select),0.]
+    # The local spectrum is correlated. Downweight samples within one resolution element.
+    scale = np.clip(.013*np.sqrt(prior_width/2.), .022, .050)
+    prior_sd = np.array([.26 if node<4050. else .20, .24, 3.4 if node<4200. else 2., .18])
+    initial = np.array([0., prior_asym, prior_center, 1.])
+    ids = np.arange(4) if fit_shape else np.array([2,3])
+    lower = np.array([-.73,-.62,-9.,.55])
+    upper = np.array([.64,.62,12.,1.50])
+    def unpack(x):
+        """Express a fitted relative log width as FWHM in angstroms."""
+        z = initial.copy()
+        z[ids] = x
+        return prior_width*np.exp(z[0]), z[1], z[2], z[3]
+    def fun(x):
+        """Combine projected feature residuals with a prior on weakly constrained parameters."""
+        fw, asym, center, depth = unpack(x)
+        return np.r_[(y-depth*templ(fw,asym,center))/scale, (x-initial[ids])/prior_sd[ids]]
+    fit = _clsf_ls(fun,initial[ids],bounds=(lower[ids],upper[ids]),loss="soft_l1",
+                   f_scale=1.5,ftol=2.e-6,xtol=1.e-5,max_nfev=50)
+    if not fit.success:
+        return fallback
+    width, asym, center, depth = unpack(fit.x)
+    rms1 = np.sqrt(np.mean((y-templ(width,asym,center))**2))
+    return [node,width,asym,center,depth,rms0,rms1,len(select),1.]
+
+
+def _clsf_arc(arc_path, observed, config):
+    """Measure signed arc profiles in the wavelength frame of this specific exposure."""
+    cfg = config.get("Wavecal", {})
+    catalog = Path(cfg.get("refpath") or "NeAr.csv")
+    if not catalog.is_file() and not catalog.is_absolute():
+        catalog = Path(__file__).resolve().parent/catalog
+    lines = np.unique(np.loadtxt(catalog, encoding="utf-8-sig",delimiter=",",usecols=0))
+    if not np.isfinite(lines).all() or len(lines)<12:
+        raise ResponseError("No usable Ne-Ar catalogue")
+    raw = _clsf_measure(arc_path,lines,int(cfg.get("window",20)))
+    if len(raw)<12 or np.any(np.diff(raw[:,1])<=0):
+        raise ResponseError("Insufficient ordered clean arc profiles")
+    vh = float(observed.header.get("VHELIO",0.)) if observed.header.get("HELAPPLY",False) else 0.
+    factor = 1.+vh/299792458.
+    raw[:,[1,2,6]] *= factor
+    return raw
+
+
+def _clsf_build(observed, template, arc_path, config, parameters):
+    """Cross-convolve observation and library locally without deconvolution.
+
+    The library is blurred by the asymmetric comparison-star LSF, while the
+    observed spectrum is blurred by the library LSF. Both receive a small
+    common smoothing to suppress aliasing of the coarse library sampling.
+    Lamp parameters constrain the red and middle spectrum. In the blue the
+    standard's continuum-free features bridge the sparse arc coverage.
+    """
+    raw = _clsf_arc(arc_path,observed,config)
+    w = observed.wave
+    is_pickles = template.metadata.get("library")=="pickles"
+    if template.fwhm is None and not is_pickles:
+        raise ResponseError("Specify template FWHM or resolving power before cross-convolution")
+    assumed = template.fwhm is None
+    assumed_r = float(parameters.get("pickles_resolving_power",500.))
+    if assumed and not (np.isfinite(assumed_r) and assumed_r>0.):
+        raise ValueError("Invalid Pickles resolving power")
+    tfwhm = w/assumed_r if assumed else np.interp(w,template.wave,template.fwhm)
+    common_sigma = float(parameters.get("common_sigma_A",.40*np.median(np.diff(template.wave))))
+    if not np.isfinite(common_sigma) or common_sigma<=0.:
+        raise ValueError("Invalid anti-aliasing width")
+    threshold = float(parameters.get("min_lsf_mass",.98))
+    if not .9 <= threshold < 1.:
+        raise ValueError("Resgen.min_lsf_mass must be >= 0.9 and < 1.0")
+    obs_sigma = np.hypot(tfwhm/_CLSF_F, common_sigma)
+    obs_op, obs_mass = _clsf_operator(w,w,observed.valid,obs_sigma,obs_sigma,0.)
+    common, common_mass = _clsf_operator(w,w,np.ones(len(w),bool),common_sigma,common_sigma,0.)
+    signal = obs_op@np.nan_to_num(observed.flux)
+    usable = observed.valid & (obs_mass>=threshold) & (common_mass>=threshold)
+    # Convert the lamp mode relative to wavecal's symmetric centroid to the first moment.
+    fw, asym, frac = _clsf_smooth_parameters(raw).T
+    lamp_delta = fw*(frac+2.*_CLSF_SQ*asym/_CLSF_F)
+    aw = raw[:,1]
+    lamp_fw = np.interp(w,aw,fw)
+    lamp_asym = np.interp(w,aw,asym)
+    lamp_shift = np.interp(w,aw,lamp_delta)
+    near = float(np.interp(4198.,aw,fw))
+    anchor = float(np.interp(4198.,aw,asym))
+    centers = []
+    for k,window in enumerate(_CLSF_WINDOWS):
+        node = window[0]
+        width = float(np.interp(node,aw,fw))
+        imbalance = float(np.interp(node,aw,asym))
+        delta = float(np.interp(node,aw,lamp_delta))
+        if k<3 and node<aw[0]:
+            width = float(np.clip(near*(1.85,1.50,1.16)[k],(8.,6.,4.)[k],(36.,31.,24.)[k]))
+            imbalance = .8*anchor
+            delta = float(np.clip(delta+(.85,.7,.5)[k],-3.,5.))
+        prior = (width,float(np.clip(imbalance,-.58,.58)),float(np.clip(delta,-6.,8.)))
+        centers.append(_clsf_profile_window(w,signal,usable,template,common,window,prior,
+                                            k<3 or (k==3 and aw[0]>4410.)))
+    centers = np.asarray(centers)
+    local = centers.copy()
+    # Limit isolated excursions in blended Ca H/K and Balmer features. A depth
+    # hitting its bound is weak evidence for a sudden change in the optics.
+    nblue = 4 if aw[0]>4410. else 3
+    nodes = centers[:nblue,0]
+    conf = np.where(centers[:nblue,4]>=1.499, .35, 1.)
+    conf[centers[:nblue,8]==0.] = .25
+    d2 = np.diff(np.eye(nblue),axis=0)/np.diff(nodes)[:,None]
+    d2 = np.diff(d2,axis=0)*55.
+    for index,penalty in ((1,.45),(2,1.5),(3,.75)):
+        values = centers[:nblue,index]
+        z = np.log(values) if index==1 else values.copy()
+        reg = np.linalg.solve(np.diag(conf)+penalty*d2.T@d2,conf*z)
+        centers[:nblue,index] = np.exp(reg) if index==1 else np.clip(reg,-.62,.62) if index==2 else reg
+    # Interpolate positive widths in log space. Approach the first measured lamp smoothly.
+    tie = max(4210.,min(4658.,aw[0]))
+    knots = np.r_[nodes,tie]
+    transition = np.clip((w-nodes[-1])/(tie-nodes[-1]),0.,1.)
+    transition = transition**2*(3.-2.*transition)
+    early = np.exp(np.interp(w,knots,np.log(np.r_[centers[:nblue,1],np.interp(tie,aw,fw)])))
+    early_asym = np.interp(w,knots,np.r_[centers[:nblue,2],np.interp(tie,aw,asym)])
+    fwhm = (1.-transition)*early + transition*lamp_fw
+    imbalance = (1.-transition)*early_asym + transition*lamp_asym
+    # Retain local lamp offsets while adding the smooth stellar registration correction.
+    offsets = centers[:,3]-np.interp(centers[:,0],aw,lamp_delta)
+    delta = lamp_shift + np.interp(w,centers[:,0],offsets)
+    if np.any(np.diff(w-delta)<=0):
+        raise ResponseError("Non-monotonic standard wavelength transfer")
+    blue = fwhm*(1.-imbalance)/_CLSF_F
+    red = fwhm*(1.+imbalance)/_CLSF_F
+    native_op, tpl_mass = _clsf_operator(template.wave,w,template.valid,blue,red,delta)
+    keep = tpl_mass>=threshold
+    op = (common@sparse.diags(keep.astype(float))@native_op).tocsr()
+    norm = np.asarray(op.sum(axis=1)).ravel()
+    tpl_op = (sparse.diags(np.divide(1.,norm,out=np.zeros_like(norm),where=norm>0.))@op).tocsr()
+    supported = usable & keep & (norm*common_mass>=threshold)
+    j = np.searchsorted(aw,w)
+    bracket = (j>0) & (j<len(aw)) & ((aw[np.minimum(j,len(aw)-1)]-aw[np.maximum(j-1,0)])<=_clsf_MAX_GAP)
+    return dict(obs_operator=obs_op,tpl_operator=tpl_op,support=supported,raw=raw,knots=centers,local=local,
+                fwhm=fwhm,asym=imbalance,delta=delta,blue=blue,red=red,arc_ok=bracket,
+                skew=_clsf_standardized_skewness(blue,red),obs_mass=obs_mass,tpl_mass=tpl_mass,
+                template_fwhm=tfwhm,common_sigma=common_sigma,assumed_r=assumed_r if assumed else None,
+                threshold=threshold,arc_name=Path(arc_path).name)
+
+
+def _clsf_hdus(model, wave, sl):
+    """Record every transfer parameter, lamp measurement and projected feature fit for auditing."""
+    def table(name, arrays):
+        """Create a compact named table with angstrom units on dimensional columns."""
+        return fits.BinTableHDU.from_columns([
+            fits.Column(name=key,array=arr,format="L" if np.asarray(arr).dtype.kind=="b" else "D",
+                        unit="Angstrom" if key.endswith("_A") or key in ("WAVELENGTH","FWHM") else None) for key,arr in arrays
+        ],name=name)
+    grid = [("WAVE_A",wave[sl])]
+    for label,key in (("FWHM_A","fwhm"),("SIGBLUE_A","blue"),("SIGRED_A","red"),
+                      ("ASYMMETRY","asym"),("SKEWNESS","skew"),("CENTROID_A","delta"),
+                      ("TPL_FWHM_A","template_fwhm"),("ARC_BRACKET","arc_ok"),
+                      ("OBS_MASS","obs_mass"),("TPL_MASS","tpl_mass"),("SUPPORTED","support")):
+        grid.append((label,model[key][sl]))
+    return [
+        table("LSF_GRID",grid),
+        table("ARC_LSF",list(zip(("LAB_A","WAVELENGTH","FWHM","ASYMMETRY","MODE_FRAC","RMS","DIRECT_A"),model["raw"].T))),
+        table("LSF_NODES",list(zip(("NODE_A","FWHM_A","ASYMMETRY","CENTROID_A","DEPTH","RMS_PRIOR","RMS_LOCAL","N_USED","FITTED"),model["knots"].T))+
+              list(zip(("LOCAL_FW_A","LOCAL_AS","LOCAL_C_A"),model["local"][:,1:4].T)))
+    ]
+
+
+def _clsf_metadata(header, parameters, model):
+    """Declare actual response settings and explicitly identify conditional fitted parameters."""
+    lines = parameters.get("lines",DEFAULT_LINES)
+    header["RSORDER"] = (int(parameters.get("order",50)),"Requested spline intervals before line masking")
+    header["RSDEG"] = (3,"Cubic spline degree")
+    header["RSSHIFT"] = (int(parameters.get("n_shifts",3)),"Requested knot shifts")
+    for name,key in (("H-alpha","HMALPHA"),("H-beta","HMBETA"),("H-gamma","HMGAMMA"),
+                     ("H-delta","HMDELTA"),("H-epsilon","HMEPS"),("H8","HM8"),("H9","HM9"),("H10","HM10")):
+        header[key] = (float((lines or {}).get(name,{}).get("width",0.)),"Mask half-width [Angstrom]")
+    if model is not None:
+        header["LSFMODE"] = "SPLIT_XCONV"
+        header["LSFARC"] = model["arc_name"]
+        header["LSFNLAMP"] = len(model["raw"])
+        header["LSFNFIT"] = int(np.sum(model["knots"][:,-1]))
+        header["LSFMIN"] = (model["threshold"],"Minimum accepted kernel area")
+        header["LSFCSIG"] = (model["common_sigma"],"Common anti-alias sigma [Angstrom]")
+        if model["assumed_r"] is not None:
+            header["TPLREST"] = (model["assumed_r"],"Assumed Pickles resolving power")
+        header["HISTORY"] = "Cross-convolution at local resolution; no deconvolution."
+        header["HISTORY"] = "Blue LSF uses regularized comparison features and lamp priors."
+        header["HISTORY"] = "Positive skewness means a longer red wing. See LSF_GRID."
+        header["HISTORY"] = "LSF parameters, masks and template mismatch are fixed in MC."
+
+
+def _clsf_provenance(headers):
+    """Preserve metadata only when shared by every member of a reference group."""
+    keys = ("LSFMODE","RSORDER","RSDEG","RSSHIFT","HMALPHA","HMBETA","HMGAMMA",
+            "HMDELTA","HMEPS","HM8","HM9","HM10","LSFMIN","LSFCSIG","TPLREST")
+    return {k:headers[0][k] for k in keys if headers and k in headers[0]
+            and all(h.get(k)==headers[0][k] for h in headers)}
+
+
+_CLSF_BALMER = {"H-alpha":6562.8, "H-beta":4861.3, "H-gamma":4340.5, "H-delta":4101.7,
+                 "H-epsilon":3970.1, "H8":3889.05, "H9":3835.38, "H10":3797.90}
+_CLSF_WIDTHS = {"H-alpha": 0., "H-beta": 16., "H-gamma": 30., "H-delta": 0.,
+                "H-epsilon": 58., "H8": 6., "H9": 22., "H10": 8.}
+
+
+def _clsf_lines(lines, parameters, wave, model):
+    """Set Balmer half-widths in angstroms while preserving separately configured nonstellar gaps."""
+    result = dict(lines or {})
+    specified = parameters.get("balmer_widths_A")
+    if specified is None:
+        return result
+    if not isinstance(specified,dict) or any(k not in _CLSF_BALMER for k in specified):
+        raise ValueError("balmer_widths_A must map supported Balmer names to nonnegative half-widths")
+    scale = float(parameters.get("balmer_min_fwhm",0.))
+    center = bool(parameters.get("balmer_track_centroid",False))
+    if not np.isfinite(scale) or scale<0. or (model is None and (scale>0. or center)):
+        raise ValueError("Invalid adaptive Balmer mask or missing LSF model")
+    for name,value in specified.items():
+        width = float(value)
+        if not np.isfinite(width) or width<0.:
+            raise ValueError("Nonfinite or negative Balmer half-width")
+        if width==0.:
+            result.pop(name,None)
+            continue
+        node = _CLSF_BALMER[name]
+        if scale>0.:
+            width = max(width,scale*float(np.interp(node,wave,model["fwhm"])))
+        if center:
+            node += float(np.interp(node,wave,model["delta"]))
+        result[name] = {"center":node,"width":width}
+    return result
+
+
+def _clsf_mask_hdu(lines):
+    """Preserve the exact masks, including any opt-in centroid and width adjustments."""
+    names = list(lines or {})
+    return fits.BinTableHDU.from_columns([
+        fits.Column(name="NAME",format="32A",array=np.asarray(names,dtype="S32")),
+        fits.Column(name="CENTER_A",format="D",unit="Angstrom",array=[lines[k]["center"] for k in names]),
+        fits.Column(name="HALFWIDTH_A",format="D",unit="Angstrom",array=[lines[k]["width"] for k in names]),
+    ],name="RESP_MASKS")
+
+
+def _prepare_response(observed, template, observed_fwhm=None, match_lsf=True, lsf_model=None):
     """Compose resolution and overlap operators on the observed standard grid."""
     observed_valid = observed.valid.copy()
     template_valid = template.valid.copy()
     observed_operator = sparse.eye(len(observed.wave), format="csr")
     template_operator = sparse.eye(len(template.wave), format="csr")
     matched = False
-    if match_lsf and observed_fwhm is not None and template.fwhm is not None:
-        observed_fwhm = np.broadcast_to(np.asarray(observed_fwhm, float), observed.wave.shape)
-        tpl_on_obs = np.interp(observed.wave, template.wave, template.fwhm)
-        obs_on_tpl = np.interp(template.wave, observed.wave, observed_fwhm)
-        common_observed = np.maximum(observed_fwhm, tpl_on_obs)
-        common_template = np.maximum(template.fwhm, obs_on_tpl)
-        observed_operator, observed_valid = smoothing_operator(
-            observed.wave, observed_fwhm, common_observed, observed.valid,
-        )
-        template_operator, template_valid = smoothing_operator(
-            template.wave, template.fwhm, common_template, template.valid,
-        )
+    if match_lsf and lsf_model is not None:
+        observed_operator = lsf_model["obs_operator"]
+        template_operator = lsf_model["tpl_operator"]
+        support = lsf_model["support"].copy()
         matched = True
-    rebin, rebin_support = density_operator(template.wave, observed.wave, template_valid)
-    template_operator = rebin @ template_operator
-    support = observed_valid & rebin_support
+    else:
+        if match_lsf and observed_fwhm is not None and template.fwhm is not None:
+            observed_fwhm = np.broadcast_to(np.asarray(observed_fwhm, float), observed.wave.shape)
+            tpl_on_obs = np.interp(observed.wave, template.wave, template.fwhm)
+            obs_on_tpl = np.interp(template.wave, observed.wave, observed_fwhm)
+            common_observed = np.maximum(observed_fwhm, tpl_on_obs)
+            common_template = np.maximum(template.fwhm, obs_on_tpl)
+            observed_operator, observed_valid = smoothing_operator(
+                observed.wave, observed_fwhm, common_observed, observed.valid,
+            )
+            template_operator, template_valid = smoothing_operator(
+                template.wave, template.fwhm, common_template, template.valid,
+            )
+            matched = True
+        rebin, rebin_support = density_operator(template.wave, observed.wave, template_valid)
+        template_operator = rebin @ template_operator
+        support = observed_valid & rebin_support
     source = observed_operator @ np.nan_to_num(observed.flux)
     source_var = observed_operator.power(2) @ np.nan_to_num(observed.variance)
     reference = template_operator @ np.nan_to_num(template.flux)
@@ -5834,13 +6331,13 @@ def _prepare_response(observed, template, observed_fwhm=None, match_lsf=True):
     return observed_operator, template_operator, ratio, ratio_var, support, matched
 
 
-def _response_ensemble(observed, template, parameters, native=None, observed_fwhm=None, identity="standard"):
-    """Repeat the full one-dimensional response fit with shared template draws."""
+def _response_inputs(observed, template, parameters, native=None, observed_fwhm=None, lsf_model=None):
+    """Compose density and LSF operators before estimating the response weights."""
     count = int(parameters.get("mc_samples", 256))
     if count < 8:
         raise ValueError("At least eight response Monte Carlo samples are required.")
     obs_operator, tpl_operator, ratio, ratio_var, support, matched = _prepare_response(
-        observed, template, observed_fwhm, bool(parameters.get("match_resolution", True)),
+        observed, template, observed_fwhm, bool(parameters.get("match_resolution", True)), lsf_model,
     )
     if native is None:
         source_flux, source_var = observed.flux, observed.variance
@@ -5864,6 +6361,16 @@ def _response_ensemble(observed, template, parameters, native=None, observed_fwh
     ratio = np.divide(source, reference, out=np.full_like(source, np.nan), where=reference > 0)
     ratio_var = np.divide(source_var_on_grid, reference**2, out=np.full_like(source, np.nan), where=reference > 0)
     ratio_var += np.divide(source**2 * reference_var, reference**4, out=np.zeros_like(source), where=reference > 0)
+    return (count, obs_operator, tpl_operator, support, matched, source_flux, source_var,
+            total_obs_operator, transformed_draws, saved_ids, ratio, ratio_var)
+
+
+def _response_ensemble(observed, template, parameters, native=None, observed_fwhm=None, identity="standard",
+                       lsf_model=None):
+    """Repeat the full one-dimensional response fit with shared template draws."""
+    (count, obs_operator, tpl_operator, support, matched, source_flux, source_var,
+     total_obs_operator, transformed_draws, saved_ids, ratio, ratio_var) = _response_inputs(
+        observed, template, parameters, native, observed_fwhm, lsf_model)
     fit_args = (
         parameters.get("lines", DEFAULT_LINES), int(parameters.get("order", 50)),
         float(parameters.get("clip_sigma", 2.5)), int(parameters.get("fit_iterations", 5)),
@@ -5915,7 +6422,7 @@ def _response_ensemble(observed, template, parameters, native=None, observed_fwh
         "normalizer": norm, "successful_shifts": shifts, "lsf_matched": matched,
         "raw_ratio": ratio, "mc_requested": count, "mc_trimmed_bins": trimmed_bins,
         "mc_fit_failures": count - len(draws),
-        "quality": quality, "extraction_covariance": saved_draws is not None,
+        "quality": quality, "extraction_covariance": transformed_draws is not None,
     }
 
 
@@ -5974,8 +6481,8 @@ def _plot_response(result, path):
     plt.close(fig)
 
 
-def generate_response_file(sci_dc_path, references, refpath, config, arc_ec_path=None):
-    """Create a supported response product and its reproducible noise ensemble."""
+def _read_response_inputs(sci_dc_path, references, refpath, config, arc_ec_path=None):
+    """Read a standard, preserve the upstream corrections, and prepare its LSF."""
     from scipy.optimize import OptimizeWarning
 
     notes = []
@@ -5983,6 +6490,7 @@ def generate_response_file(sci_dc_path, references, refpath, config, arc_ec_path
     template = load_template(sci_dc_path, references, refpath, config)
     notes.extend(template.metadata["warnings"])
     parameters = dict(config.get("Resgen", {}))
+    custom_lines = "lines" in parameters
     native = _native_source(sci_dc_path, observed)
     if not native[-1]:
         _warning(f"{Path(sci_dc_path).name}: pre-resampling noise provenance missing; output-bin independence is an approximation.", notes)
@@ -6029,18 +6537,50 @@ def generate_response_file(sci_dc_path, references, refpath, config, arc_ec_path
             _warning(f"{Path(sci_dc_path).name}: valid airmass unavailable; skipped standard telluric correction.", notes)
     observed_fwhm = None
     arc_measurements = None
-    if "observed_fwhm_angstrom" in parameters:
+    lsf_model = None
+    mode = str(parameters.get("lsf_mode", "auto")).lower()
+    if mode not in ("legacy", "chromatic", "auto"):
+        raise ValueError("Resgen.lsf_mode must be legacy, chromatic or auto")
+    requested = bool(parameters.get("match_resolution", True))
+    use_arc = requested and arc_ec_path is not None and "observed_fwhm_angstrom" not in parameters
+    applicable = template.metadata.get("library") == "pickles" or template.fwhm is not None
+    if use_arc:
+        _check_response_arc(arc_ec_path, observed)
+    if requested and mode == "chromatic" and not (use_arc and applicable):
+        raise ResponseError("Chromatic mode requires a matching arc and a known template LSF")
+    if use_arc and applicable and mode != "legacy":
+        try:
+            lsf_model = _clsf_build(observed, template, arc_ec_path, config, parameters)
+            if not np.all(lsf_model["knots"][:3, -1] > 0.):
+                _warning(f"{Path(sci_dc_path).name}: missing blue features; using lamp priors where needed.", notes)
+        except (ResponseError, OSError, KeyError) as exc:
+            if mode == "chromatic":
+                raise ResponseError(f"Requested chromatic LSF unavailable: {exc}") from exc
+            _warning(f"{Path(sci_dc_path).name}: chromatic LSF unavailable ({exc}); using legacy path.", notes)
+    if lsf_model is not None:
+        parameters.setdefault("order", 49)
+        if not custom_lines:
+            parameters.setdefault("balmer_widths_A", _CLSF_WIDTHS)
+    elif "observed_fwhm_angstrom" in parameters:
         observed_fwhm = np.full(len(observed.wave), float(parameters["observed_fwhm_angstrom"]))
-    elif arc_ec_path is not None and bool(parameters.get("match_resolution", True)):
+    elif use_arc:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", OptimizeWarning)
                 observed_fwhm, arc_measurements = estimate_arc_fwhm(arc_ec_path, observed.wave, config.get("Wavecal", {}))
-        except (ResponseError, ValueError, OSError):
+        except (ResponseError, ValueError, OSError, KeyError):
             # Unavailable widths remain reflected by LSFMATCH and LSFMODE.
             pass
+    parameters["lines"] = _clsf_lines(parameters.get("lines",DEFAULT_LINES),parameters,observed.wave,lsf_model)
+    return observed,template,parameters,native,observed_fwhm,lsf_model,arc_measurements,notes,telluric_result
+
+
+def generate_response_file(sci_dc_path, references, refpath, config, arc_ec_path=None, *, output_dir=None):
+    """Create a full response ensemble with optional isolated output and fitted LSF metadata."""
+    (observed,template,parameters,native,observed_fwhm,lsf_model,arc_measurements,
+     notes,telluric_result) = _read_response_inputs(sci_dc_path,references,refpath,config,arc_ec_path)
     result = _response_ensemble(
-        observed, template, parameters, native, observed_fwhm, _frame_identity(sci_dc_path, observed.header),
+        observed, template, parameters, native, observed_fwhm, _frame_identity(sci_dc_path, observed.header), lsf_model,
     )
     if result["successful_shifts"] < int(parameters.get("n_shifts", 3)):
         _warning(f"{Path(sci_dc_path).name}: only {result['successful_shifts']} shifted spline fits succeeded.", notes)
@@ -6083,11 +6623,15 @@ def generate_response_file(sci_dc_path, references, refpath, config, arc_ec_path
     header["HISTORY"] = "Cross-frame covariance from shared masters is not modeled."
     header["HISTORY"] = "Template mismatch systematics are not included in VARIANCE."
     header["HISTORY"] = "Template provenance: " + template.metadata["provenance"]
-    if result["lsf_matched"]:
+    _clsf_metadata(header, parameters, lsf_model)
+    if result["lsf_matched"] and lsf_model is None:
         header["HISTORY"] = "Arc LSF approximates stellar LSF; slit-illumination mismatch is not measured."
     output = str(sci_dc_path).replace(".ec_dc.fits", ".res.fits")
     if output == str(sci_dc_path):
         raise ValueError("Expected .ec_dc.fits input for response generation.")
+    if output_dir is not None:
+        Path(output_dir).mkdir(exist_ok=True,parents=True)
+        output = str(Path(output_dir)/Path(output).name)
     hdus = [
         fits.PrimaryHDU(result["flux"][sl].astype(np.float32), header),
         fits.ImageHDU(result["variance"][sl].astype(np.float32), name="VARIANCE"),
@@ -6096,6 +6640,9 @@ def generate_response_file(sci_dc_path, references, refpath, config, arc_ec_path
         fits.ImageHDU(result["sample_ids"], name="MC_INDEX"),
         fits.ImageHDU(result["quality"][sl], _quality_header(), name="QUALITY"),
     ]
+    hdus.append(_clsf_mask_hdu(parameters.get("lines",DEFAULT_LINES)))
+    if lsf_model is not None:
+        hdus.extend(_clsf_hdus(lsf_model,observed.wave,sl))
     if arc_measurements is not None:
         hdus.append(fits.BinTableHDU.from_columns([
             fits.Column(name="WAVELENGTH", format="D", unit="Angstrom", array=arc_measurements[:, 0]),
@@ -6184,6 +6731,7 @@ def _group_response(file_list, star_coord, site):
         "scatter": scatter, "paths": paths, "nref": len(paths),
         "template_media": sorted(set(str(spec.header.get("TPLMED", "unknown")) for spec, _, _ in loaded)),
         "lsf_matched": all(bool(spec.header.get("LSFMATCH", False)) for spec, _, _ in loaded),
+        "response_settings": _clsf_provenance([spec.header for spec, _, _ in loaded]),
         "template_stat_known": all(bool(spec.header.get("TPLSTAT", False)) for spec, _, _ in loaded),
         "native_mc": all(bool(spec.header.get("NATIVEMC", False)) for spec, _, _ in loaded),
         "extraction_covariance": all(bool(spec.header.get("EXTCOV", False)) for spec, _, _ in loaded),
@@ -6276,7 +6824,8 @@ def _relative_normalization_window(wave, valid, config):
                           minimum_bins=minimum_bins, minimum_coverage=minimum_coverage)
 
 
-def _correct_one(path, front, back, target_coord, site, config, group_number, target_name):
+def _correct_one(path, front, back, target_coord, site, config, group_number, target_name,
+                 *, output_dir=None, target_airmass=None):
     """Write response-corrected relative flux and conditional MC uncertainties.
 
     Project the bracketing standard groups onto the science wavelength grid
@@ -6286,7 +6835,8 @@ def _correct_one(path, front, back, target_coord, site, config, group_number, ta
     deviation of these normalized draws, including their spectral correlation;
     template-mismatch systematics and cross-frame master covariance are excluded.
 
-    Write or replace the target's relative-flux FITS product beside ``path``.
+    Write relative flux beside the input or into the specified output directory.
+    An explicit recorded mid-exposure airmass may be supplied for offline replay.
     Return its filename, warnings, and supported wavelength bounds. Missing
     response support or invalid normalization raises ``ResponseError``.
     """
@@ -6303,7 +6853,8 @@ def _correct_one(path, front, back, target_coord, site, config, group_number, ta
         log_back, back_draws, scatter_back, supported_back = log_front, front_draws, scatter_front, supported_front
     else:
         log_back, back_draws, scatter_back, supported_back = _project_group(back, spectrum.wave, identifiers)
-    current_airmass = get_airmass(spectrum.header, target_coord, site)
+    current_airmass = (get_airmass(spectrum.header, target_coord, site) if target_airmass is None
+                       else float(target_airmass))
     if current_airmass is None or not np.isfinite(current_airmass) or current_airmass < 1:
         raise ResponseError(f"{Path(path).name}: target airmass unavailable; no invented fallback is permitted.")
     x1, x2 = front["airmass"], back["airmass"]
@@ -6398,6 +6949,11 @@ def _correct_one(path, front, back, target_coord, site, config, group_number, ta
     header["CROSSCAL"] = ("NOT_MODELED", "Cross-frame master-calibration covariance")
     header["TPLMED"] = ",".join(sorted(set(front.get("template_media", ["unknown"]) + back.get("template_media", ["unknown"]))))
     header["LSFMATCH"] = bool(front.get("lsf_matched", False) and back.get("lsf_matched", False))
+    rs = _clsf_provenance([g.get("response_settings",{}) for g in (front,back)])
+    for key,value in rs.items():
+        header[key] = value
+    if rs.get("LSFMODE")=="SPLIT_XCONV":
+        header["HISTORY"] = "Cross-convolution applied to standards only. Target LSF retained."
     header["TPLSTAT"] = bool(front.get("template_stat_known", False) and back.get("template_stat_known", False))
     header["NATIVEMC"] = bool(native_available and front.get("native_mc", False) and back.get("native_mc", False))
     header["EXTCOV"] = bool("extraction_samples" in spectrum.metadata
@@ -6429,6 +6985,9 @@ def _correct_one(path, front, back, target_coord, site, config, group_number, ta
     match = re.search(r"-(\d+)\.ec_dc\.fits$", Path(path).name)
     suffix = match.group(1) if match else Path(path).stem.replace(".ec_dc", "")
     output = Path(path).parent / f"T{group_number + 1:03d}_{target_name}_relflux_{suffix}.fits"
+    if output_dir is not None:
+        Path(output_dir).mkdir(exist_ok=True,parents=True)
+        output = Path(output_dir)/Path(output).name
     scatter = np.abs(1 - weight) * scatter_front + np.abs(weight) * scatter_back
     target_quality = _quality_array(spectrum).copy()
     if telluric_result is not None and telluric_result.applied:

@@ -54,7 +54,26 @@ Resgen:
     relflux_norm_window: [5400.0, 5600.0]  # Science-grid wavelengths in Angstrom.
     relflux_norm_min_coverage: 0.9  # Minimum supported fraction of this interval.
     relflux_norm_min_bins: 20  # Required valid bins within the interval.
-    order: 54  # Number of intervals for response fitting.
+    order: 49  # Number of intervals for the cubic response spline.
+    match_resolution: true
+    lsf_mode: auto  # chromatic requires a usable arc and template LSF; legacy uses the previous matcher.
+    pickles_resolving_power: 500.0  # Used only if no Pickles FWHM is available.
+    common_sigma_A: 2.0  # Additional Gaussian sigma on both sides of the cross-convolution.
+    min_lsf_mass: 0.98  # Fraction of kernel area required on good samples.
+    balmer_widths_A:  # Half-widths in air Angstrom. Zero disables that mask.
+        H-alpha: 0.0
+        H-beta: 16.0
+        H-gamma: 30.0
+        H-delta: 0.0
+        H-epsilon: 58.0
+        H8: 6.0
+        H9: 22.0
+        H10: 8.0
+    balmer_min_fwhm: 0.0  # Minimum half-width of enabled Balmer masks in local FWHM units. Zero disables this minimum.
+    balmer_track_centroid: false  # Shift each Balmer mask center by the fitted local LSF centroid offset when true.
+    clip_sigma: 2.5  # Clipping threshold in standard deviations of the error-normalized spline residuals.
+    fit_iterations: 5  # Maximum number of spline fitting and clipping iterations per knot grid.
+    n_shifts: 3  # Number of offset knot grids to fit. The final response is the median of successful fits.
     plotyn: 1
 
 # Optional site-aware HITRAN2020 LUT telluric correction.
